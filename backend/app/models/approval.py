@@ -1,16 +1,20 @@
-"""
+﻿"""
 Approval, policy, delegation, and audit database models.
+
 
 These models support tenant-scoped human-in-the-loop review: approval requests,
 multi-approver decisions, approval policies, temporary delegations, reminders,
 escalations, and immutable approval audit events.
 """
 
+
 from __future__ import annotations
+
 
 import uuid
 from datetime import datetime
 from typing import Any
+
 
 from sqlalchemy import (
     Boolean,
@@ -23,13 +27,14 @@ from sqlalchemy import (
     UniqueConstraint,
     func,
 )
-from sqlalchemy.dialects.postgresql import JSONB
+from app.models.base import JSONB
 from sqlalchemy.dialects.postgresql import UUID as PGUUID
 from sqlalchemy.orm import (
     Mapped,
     mapped_column,
     relationship,
 )
+
 
 from app.core.database import Base
 from app.models.base import (
@@ -39,16 +44,20 @@ from app.models.base import (
 )
 
 
+
 class Approval(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     """
     Human approval request for a workflow execution or resource.
+
 
     An approval may require one or more reviewers. Its lifecycle moves from
     `pending` to `approved`, `rejected`, `changes_requested`, `expired`, or
     `cancelled`.
     """
 
+
     __tablename__ = "approvals"
+
 
     # -------------------------------------------------------------------------
     # Identity and ownership
@@ -336,9 +345,142 @@ class Approval(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         )
 
 
+class ApprovalRequestModel(UUIDPrimaryKeyMixin, TimestampMixin, Base):
+    """
+    Workflow-scoped approval request used by approval CRUD operations.
+    """
+
+    __tablename__ = "approval_requests"
+
+    tenant_id: Mapped[uuid.UUID] = mapped_column(
+        PGUUID(as_uuid=True),
+        nullable=False,
+        index=True,
+    )
+
+    workflow_id: Mapped[uuid.UUID] = mapped_column(
+        PGUUID(as_uuid=True),
+        ForeignKey(
+            "workflow_executions.id",
+            ondelete="CASCADE",
+        ),
+        nullable=False,
+        index=True,
+    )
+
+    workflow_step: Mapped[str] = mapped_column(
+        String(150),
+        nullable=False,
+        index=True,
+    )
+
+    requested_by: Mapped[uuid.UUID | None] = mapped_column(
+        PGUUID(as_uuid=True),
+        nullable=True,
+        index=True,
+    )
+
+    approver_role: Mapped[str | None] = mapped_column(
+        String(100),
+        nullable=True,
+        index=True,
+    )
+
+    approver_user_id: Mapped[uuid.UUID | None] = mapped_column(
+        PGUUID(as_uuid=True),
+        nullable=True,
+        index=True,
+    )
+
+    payload: Mapped[dict[str, Any]] = mapped_column(
+        JSONB,
+        default=dict,
+        nullable=False,
+    )
+
+    status: Mapped[str] = mapped_column(
+        String(50),
+        default="pending",
+        nullable=False,
+        index=True,
+    )
+
+    decision: Mapped[str | None] = mapped_column(
+        String(50),
+        nullable=True,
+        index=True,
+    )
+
+    decision_comment: Mapped[str | None] = mapped_column(
+        Text,
+        nullable=True,
+    )
+
+    decided_by: Mapped[uuid.UUID | None] = mapped_column(
+        PGUUID(as_uuid=True),
+        nullable=True,
+        index=True,
+    )
+
+    decided_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+
+    expires_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+        index=True,
+    )
+
+    __table_args__ = (
+        Index(
+            "ix_approval_requests_tenant_status_created",
+            "tenant_id",
+            "status",
+            "created_at",
+        ),
+        Index(
+            "ix_approval_requests_workflow_status",
+            "workflow_id",
+            "status",
+        ),
+        Index(
+            "ix_approval_requests_tenant_approver_status",
+            "tenant_id",
+            "approver_user_id",
+            "status",
+        ),
+    )
+
+    @property
+    def is_pending(self) -> bool:
+        """Return whether the approval request is still pending."""
+        return self.status == "pending"
+
+    @property
+    def is_terminal(self) -> bool:
+        """Return whether the approval request has reached a final outcome."""
+        return self.status in {
+            "approved",
+            "rejected",
+            "cancelled",
+            "expired",
+        }
+
+    def __repr__(self) -> str:
+        """Return a concise representation of the approval request."""
+        return (
+            f"<ApprovalRequestModel id={self.id} "
+            f"workflow_id={self.workflow_id} "
+            f"status={self.status!r}>"
+        )
+
+
 class ApprovalDecision(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     """
     ORM model representing one reviewer decision on an approval.
+
 
     This supports multi-approver workflows while preserving an immutable
     decision history.
@@ -423,6 +565,7 @@ class ApprovalDecision(UUIDPrimaryKeyMixin, TimestampMixin, Base):
 class ApprovalPolicy(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     """
     Tenant approval policy for workflow types and steps.
+
 
     Policies define who must approve, how many approvals are required, SLA
     behavior, and escalation rules.
@@ -529,6 +672,7 @@ class ApprovalPolicy(UUIDPrimaryKeyMixin, TimestampMixin, Base):
 class ApprovalDelegation(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     """
     Temporary approval delegation between users.
+
 
     A delegation allows a delegate to act on behalf of a delegator for a
     specified workflow type and time window.
@@ -825,4 +969,5 @@ __all__ = [
     "ApprovalDelegation",
     "ApprovalPolicy",
     "ApprovalReminder",
+    "ApprovalRequestModel",
 ]

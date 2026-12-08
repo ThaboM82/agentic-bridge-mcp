@@ -12,7 +12,7 @@ from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.exceptions import ValidationError
-from app.models.vector_embedding_model import VectorEmbeddingModel
+from app.models.vector_model import VectorEmbeddingModel
 from app.repositories.base_repository import BaseRepository
 
 

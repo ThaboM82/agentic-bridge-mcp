@@ -1,5 +1,4 @@
-"""
-Document ingestion and semantic-search API routes.
+"""Document ingestion and semantic-search API routes.
 
 These routes provide tenant-scoped document ingestion, vector search,
 document listing, retrieval, updates, deletion, statistics, and chunk-level
@@ -9,6 +8,7 @@ semantic retrieval.
 
 from __future__ import annotations
 
+import json
 import logging
 from datetime import datetime
 from typing import Annotated, Any, List
@@ -22,6 +22,7 @@ from fastapi import (
     Request,
     status,
 )
+from fastapi.responses import StreamingResponse
 from sqlalchemy import (
     func,
     select,
@@ -41,28 +42,30 @@ from app.schemas.documents import (
     DocumentCreate,
     DocumentResponse,
 )
+from app.schemas.ingestion import (
+    BatchIngestionRequest,
+    IngestionJobCreatedResponse,
+    IngestionJobResponse,
+)
 from app.schemas.search import (
     SearchQuery,
     SearchResponse,
     SearchResultItem,
 )
 from app.services.document_service import (
+    batch_ingestion_service,
     document_service,
 )
 
 
-logger = logging.getLogger(
-    __name__
-)
+logger = logging.getLogger(__name__)
 
 
 router = APIRouter(
     prefix="/documents",
     tags=["Documents & Vector Search"],
     dependencies=[
-        Depends(
-            get_current_user
-        )
+        Depends(get_current_user),
     ],
 )
 
@@ -70,7 +73,6 @@ router = APIRouter(
 # ---------------------------------------------------------------------------
 # Dependencies
 # ---------------------------------------------------------------------------
-
 
 async def get_pagination(
     skip: Annotated[
@@ -99,6 +101,7 @@ Pagination = Annotated[
     Depends(get_pagination),
 ]
 
+
 DatabaseSession = Annotated[
     AsyncSession,
     Depends(get_db),
@@ -109,17 +112,14 @@ DatabaseSession = Annotated[
 # Helpers
 # ---------------------------------------------------------------------------
 
-
 async def _get_document_or_404(
     db: AsyncSession,
     document_id: UUID,
 ) -> DocumentChunk:
     """Retrieve a document chunk or raise a 404 error."""
-    document = (
-        await db.get(
-            DocumentChunk,
-            document_id,
-        )
+    document = await db.get(
+        DocumentChunk,
+        document_id,
     )
 
     if not document:
@@ -143,9 +143,7 @@ def _apply_document_filters(
     filtered_documents = documents
 
     if document_type:
-        normalized_type = (
-            document_type.strip().lower()
-        )
+        normalized_type = document_type.strip().lower()
 
         filtered_documents = [
             document
@@ -156,9 +154,7 @@ def _apply_document_filters(
         ]
 
     if source:
-        normalized_source = (
-            source.strip().lower()
-        )
+        normalized_source = source.strip().lower()
 
         filtered_documents = [
             document
@@ -191,7 +187,6 @@ def _apply_document_filters(
 # Document ingestion
 # ---------------------------------------------------------------------------
 
-
 @router.post(
     "",
     response_model=DocumentResponse,
@@ -206,14 +201,25 @@ async def ingest_document(
     payload: DocumentCreate,
     db: DatabaseSession,
     request: Request,
+    current_user: Annotated[
+        Any,
+        Depends(get_current_user),
+    ],
 ) -> DocumentResponse:
     """Create a document chunk and generate its vector embedding."""
+    if current_user is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Authentication required.",
+            headers={
+                "WWW-Authenticate": "Bearer",
+            },
+        )
+
     try:
-        document = (
-            await document_service.create_document(
-                db,
-                payload,
-            )
+        document = await document_service.create_document(
+            db,
+            payload,
         )
 
         await db.commit()
@@ -221,9 +227,7 @@ async def ingest_document(
         logger.info(
             "Document ingested.",
             extra={
-                "document_id": str(
-                    document.id
-                ),
+                "document_id": str(document.id),
                 "title": payload.title,
                 "request_id": request.headers.get(
                     "X-Request-ID"
@@ -232,6 +236,7 @@ async def ingest_document(
         )
 
         return document
+
     except ValueError as exc:
         await db.rollback()
 
@@ -239,6 +244,7 @@ async def ingest_document(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail=str(exc),
         ) from exc
+
     except Exception as exc:
         await db.rollback()
 
@@ -260,9 +266,156 @@ async def ingest_document(
 
 
 # ---------------------------------------------------------------------------
-# Semantic search
+# Batch ingestion
 # ---------------------------------------------------------------------------
 
+@router.post(
+    "/ingest/batch",
+    response_model=IngestionJobCreatedResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+    summary="Start batch ingestion",
+    description=(
+        "Queues an asynchronous batch-ingestion job for document embedding "
+        "and storage."
+    ),
+)
+async def start_batch_ingestion(
+    payload: BatchIngestionRequest,
+    db: DatabaseSession,
+    current_user: Annotated[
+        Any,
+        Depends(get_current_user),
+    ],
+    request: Request,
+) -> IngestionJobCreatedResponse:
+    """Queue an asynchronous batch-ingestion job."""
+    if current_user is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Authentication required.",
+            headers={
+                "WWW-Authenticate": "Bearer",
+            },
+        )
+
+    try:
+        job = await batch_ingestion_service.create_job(
+            payload,
+            current_user=current_user,
+        )
+
+        job_id = job["job_id"]
+
+        logger.info(
+            "Batch ingestion job started.",
+            extra={
+                "job_id": job_id,
+                "document_count": job["total_documents"],
+                "request_id": request.headers.get(
+                    "X-Request-ID"
+                ),
+            },
+        )
+
+        return IngestionJobCreatedResponse(
+            job_id=job_id,
+            status=job["status"],
+            total_documents=job["total_documents"],
+            total_batches=job["total_batches"],
+            progress_percent=job["progress_percent"],
+            status_endpoint=(
+                f"/api/v1/documents/ingest/jobs/{job_id}"
+            ),
+            stream_endpoint=(
+                f"/api/v1/documents/ingest/jobs/{job_id}/stream"
+            ),
+        )
+
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=str(exc),
+        ) from exc
+
+    except Exception as exc:
+        logger.exception(
+            "Batch ingestion job creation failed.",
+        )
+
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Unable to start batch ingestion.",
+        ) from exc
+
+
+@router.get(
+    "/ingest/jobs/{job_id}",
+    response_model=IngestionJobResponse,
+    summary="Get ingestion job",
+    description="Returns the current progress of an ingestion job.",
+)
+async def get_ingestion_job(
+    job_id: str,
+    db: DatabaseSession,
+) -> IngestionJobResponse:
+    """Retrieve ingestion-job progress."""
+    try:
+        job = await batch_ingestion_service.get_job(
+            job_id,
+        )
+
+    except KeyError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Ingestion job not found.",
+        ) from exc
+
+    return job
+
+
+@router.get(
+    "/ingest/jobs/{job_id}/stream",
+    summary="Stream ingestion job progress",
+    description=(
+        "Streams Server-Sent Events for an ingestion job. The first event "
+        "is always a connection acknowledgement."
+    ),
+)
+async def stream_ingestion_job(
+    job_id: str,
+) -> StreamingResponse:
+    """Stream ingestion-job progress using Server-Sent Events."""
+
+    async def event_stream():
+        async for event in batch_ingestion_service.stream_job(
+            job_id,
+        ):
+            event_name = event["event"]
+            payload = json.dumps(
+                event,
+                default=str,
+                separators=(",", ":"),
+            )
+
+            yield (
+                f"event: {event_name}\n"
+                f"data: {payload}\n\n"
+            )
+
+    return StreamingResponse(
+        event_stream(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+# ---------------------------------------------------------------------------
+# Semantic search
+# ---------------------------------------------------------------------------
 
 @router.post(
     "/search",
@@ -292,10 +445,7 @@ async def semantic_search(
         logger.info(
             "Semantic search completed.",
             extra={
-                "query": payload.query,
-                "result_count": len(
-                    results
-                ),
+                "result_count": len(results),
                 "request_id": request.headers.get(
                     "X-Request-ID"
                 ),
@@ -305,10 +455,9 @@ async def semantic_search(
         return SearchResponse(
             query=payload.query,
             results=results,
-            total_results=len(
-                results
-            ),
+            total_results=len(results),
         )
+
     except ValueError as exc:
         await db.rollback()
 
@@ -316,15 +465,15 @@ async def semantic_search(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail=str(exc),
         ) from exc
+
     except Exception as exc:
         await db.rollback()
 
         logger.exception(
-            "Semantic search failed request_id=%s query=%r",
+            "Semantic search failed request_id=%s",
             request.headers.get(
                 "X-Request-ID"
             ),
-            payload.query,
         )
 
         raise HTTPException(
@@ -339,7 +488,6 @@ async def semantic_search(
 # ---------------------------------------------------------------------------
 # Document collection
 # ---------------------------------------------------------------------------
-
 
 @router.get(
     "",
@@ -394,9 +542,7 @@ async def list_documents(
         .limit(limit)
     )
 
-    result = await db.execute(
-        statement
-    )
+    result = await db.execute(statement)
 
     documents = list(
         result.scalars().all()
@@ -409,8 +555,6 @@ async def list_documents(
         created_after=created_after,
         created_before=created_before,
     )
-
-    await db.commit()
 
     return documents
 
@@ -434,17 +578,11 @@ async def get_document_stats(
         count_statement
     )
 
-    total_documents = (
-        result.scalar_one()
-    )
-
-    await db.commit()
+    total_documents = result.scalar_one()
 
     return {
         "total_documents": total_documents,
-        "embedding_model": (
-            "text-embedding-3-small"
-        ),
+        "embedding_model": "text-embedding-3-small",
         "vector_index": "pgvector",
     }
 
@@ -452,7 +590,6 @@ async def get_document_stats(
 # ---------------------------------------------------------------------------
 # Individual documents
 # ---------------------------------------------------------------------------
-
 
 @router.get(
     "/{document_id}",
@@ -465,11 +602,9 @@ async def get_document(
     db: DatabaseSession,
 ) -> DocumentResponse:
     """Retrieve a document chunk by ID."""
-    document = (
-        await _get_document_or_404(
-            db,
-            document_id,
-        )
+    document = await _get_document_or_404(
+        db,
+        document_id,
     )
 
     await db.commit()
@@ -488,31 +623,22 @@ async def delete_document(
     db: DatabaseSession,
 ) -> dict:
     """Delete a document chunk by ID."""
-    document = (
-        await _get_document_or_404(
-            db,
-            document_id,
-        )
+    document = await _get_document_or_404(
+        db,
+        document_id,
     )
 
-    await db.delete(
-        document
-    )
-
+    await db.delete(document)
     await db.commit()
 
     logger.info(
         "Document deleted.",
         extra={
-            "document_id": str(
-                document_id
-            ),
+            "document_id": str(document_id),
         },
     )
 
     return {
-        "document_id": str(
-            document_id
-        ),
+        "document_id": str(document_id),
         "deleted": True,
     }

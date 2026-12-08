@@ -13,7 +13,7 @@ from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.exceptions import ValidationError
-from app.models.artifact_model import ArtifactModel
+from app.models.artifact import Artifact as ArtifactModel
 from app.repositories.base_repository import BaseRepository
 
 

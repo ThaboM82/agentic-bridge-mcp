@@ -1,5 +1,5 @@
-﻿"""
-Comprehensive tests for the requirements-extraction workflow node.
+﻿"""Comprehensive tests for the requirements-extraction workflow node.
+
 
 These tests cover brief-text construction, requirement normalization, output
 schema validation, prompt construction, successful extraction, provider
@@ -7,13 +7,17 @@ failures, malformed model output, retry metadata, execution logging, and
 security boundaries.
 """
 
+
 from __future__ import annotations
+
 
 import asyncio
 from unittest.mock import AsyncMock, patch
 
+
 import pytest
 from pydantic import ValidationError
+
 
 from app.core.enums import JobStatus, WorkflowStep
 from app.core.exceptions import (
@@ -77,6 +81,7 @@ def mock_llm_service():
         mock_service = AsyncMock()
         mock_service_class.return_value = mock_service
 
+
         yield mock_service
 
 
@@ -116,6 +121,7 @@ def test_empty_brief_is_rejected():
     with pytest.raises(WorkflowStateError):
         _build_brief_text("   ")
 
+
     with pytest.raises(WorkflowStateError):
         _build_brief_text(None)
 
@@ -128,6 +134,7 @@ def test_empty_string_brief_is_rejected():
 def test_non_string_brief_is_rejected():
     with pytest.raises(WorkflowStateError):
         _build_brief_text(123)
+
 
     with pytest.raises(WorkflowStateError):
         _build_brief_text(
@@ -155,10 +162,12 @@ def test_normalize_requirement():
         == "Create a dashboard."
     )
 
+
     assert (
         _normalize_requirement("   ")
         is None
     )
+
 
     assert (
         _normalize_requirement(123)
@@ -184,6 +193,7 @@ def test_normalize_requirement_preserves_sentence():
     requirement = (
         "Users must authenticate before viewing metrics."
     )
+
 
     assert (
         _normalize_requirement(requirement)
@@ -221,6 +231,7 @@ def test_requirements_schema_normalizes_values():
         confidence=0.8,
     )
 
+
     assert output.requirements == [
         "Create a dashboard",
         "Show key metrics",
@@ -243,6 +254,7 @@ def test_requirements_schema_supports_full_output():
         confidence=0.85,
     )
 
+
     assert output.requirements == [
         "Build a dashboard",
         "Show key metrics",
@@ -263,6 +275,7 @@ def test_requirements_schema_defaults_optional_lists():
         ],
         confidence=0.9,
     )
+
 
     assert output.assumptions == []
     assert output.missing_information == []
@@ -320,10 +333,12 @@ def test_requirements_schema_accepts_maximum_requirements():
         for index in range(100)
     ]
 
+
     output = RequirementsExtractionOutputSchema(
         requirements=requirements,
         confidence=0.8,
     )
+
 
     assert len(output.requirements) == 100
 
@@ -349,6 +364,7 @@ def test_requirements_schema_rejects_unknown_fields():
             unexpected_field="value",
         )
 
+
     assert any(
         error["type"] == "extra_forbidden"
         for error in exc_info.value.errors()
@@ -372,6 +388,7 @@ def test_build_messages():
         )
     )
 
+
     assert len(messages) == 2
     assert (
         "Build an analytics dashboard."
@@ -391,6 +408,7 @@ def test_build_messages_includes_format_instructions():
         )
     )
 
+
     assert (
         "Return valid JSON only."
         in messages[0].content
@@ -408,6 +426,7 @@ def test_build_messages_includes_prompt_version():
             ),
         )
     )
+
 
     assert (
         REQUIREMENTS_EXTRACTION_PROMPT_VERSION
@@ -468,9 +487,11 @@ async def test_requirements_node_extracts_requirements(
         )
     )
 
+
     result = await requirements_node(
         state_with_documents
     )
+
 
     assert (
         result["current_step"]
@@ -506,9 +527,11 @@ async def test_requirements_node_preserves_execution_identity(
         )
     )
 
+
     result = await requirements_node(
         state_with_documents
     )
+
 
     assert result["execution_id"] == "wf_123"
     assert result["brief_id"] == "brief_456"
@@ -529,9 +552,11 @@ async def test_requirements_node_records_prompt_version(
         )
     )
 
+
     result = await requirements_node(
         state_with_documents
     )
+
 
     assert (
         result["requirements_prompt_version"]
@@ -552,13 +577,16 @@ async def test_requirements_node_records_execution_logs(
         )
     )
 
+
     result = await requirements_node(
         state_with_documents
     )
 
+
     execution_logs = result[
         "execution_logs"
     ]
+
 
     assert isinstance(execution_logs, list)
     assert execution_logs
@@ -577,11 +605,14 @@ async def test_requirements_node_does_not_expose_brief_text(
         )
     )
 
+
     result = await requirements_node(
         state_with_documents
     )
 
+
     serialized_result = str(result)
+
 
     assert (
         "Build an internal analytics dashboard."
@@ -601,7 +632,9 @@ async def test_requirements_node_requires_brief():
         raw_brief_text="   ",
     )
 
+
     result = await requirements_node(state)
+
 
     assert (
         result["current_step"]
@@ -623,9 +656,11 @@ async def test_requirements_node_fails_on_missing_brief(
         "raw_brief_text": None,
     }
 
+
     result = await requirements_node(
         invalid_state
     )
+
 
     assert (
         result["requirements_status"]
@@ -646,9 +681,11 @@ async def test_requirements_node_fails_on_empty_requirements(
         )
     )
 
+
     result = await requirements_node(
         state_with_documents
     )
+
 
     assert (
         result["requirements_status"]
@@ -674,9 +711,11 @@ async def test_requirements_node_fails_on_low_confidence(
         )
     )
 
+
     result = await requirements_node(
         state_with_documents
     )
+
 
     assert (
         result["requirements_status"]
@@ -696,6 +735,7 @@ async def test_requirements_node_handles_provider_failure(
 ):
     result = await requirements_node(state)
 
+
     assert (
         result["current_step"]
         == WorkflowStep.REQUIREMENTS
@@ -711,9 +751,11 @@ async def test_requirements_node_handles_provider_timeout(
         "LLM provider timed out"
     )
 
+
     result = await requirements_node(
         state_with_documents
     )
+
 
     assert (
         result["requirements_status"]
@@ -731,9 +773,11 @@ async def test_requirements_node_handles_external_provider_failure(
         "LLM provider unavailable"
     )
 
+
     result = await requirements_node(
         state_with_documents
     )
+
 
     assert (
         result["requirements_status"]
@@ -747,13 +791,15 @@ async def test_requirements_node_handles_malformed_model_output(
     state_with_documents: dict,
     mock_llm_service: AsyncMock,
 ):
-    mock_llm_service.generate_structured.side_effect = ValidationError(
+    mock_llm_service.generate_structured.side_effect = ValueError(
         "Model returned invalid structured output"
     )
+
 
     result = await requirements_node(
         state_with_documents
     )
+
 
     assert (
         result["requirements_status"]
@@ -771,11 +817,14 @@ async def test_provider_failure_does_not_leak_internal_details(
         "internal secret database password"
     )
 
+
     result = await requirements_node(
         state_with_documents
     )
 
+
     serialized_result = str(result).lower()
+
 
     assert "internal secret" not in serialized_result
     assert "database password" not in serialized_result
@@ -800,9 +849,11 @@ async def test_successful_requirements_have_no_error_metadata(
         )
     )
 
+
     result = await requirements_node(
         state_with_documents
     )
+
 
     assert result["current_error"] is None
     assert result["recoverable_error"] is False
@@ -817,9 +868,11 @@ async def test_failed_requirements_set_error_metadata(
         "LLM provider timed out"
     )
 
+
     result = await requirements_node(
         state_with_documents
     )
+
 
     assert result["current_error"]
     assert result["error_code"]
@@ -838,14 +891,17 @@ async def test_failed_requirements_record_recovery_history(
         "LLM provider timed out"
     )
 
+
     result = await requirements_node(
         state_with_documents
     )
+
 
     recovery_history = result.get(
         "recovery_history",
         [],
     )
+
 
     assert isinstance(recovery_history, list)
 
@@ -868,9 +924,11 @@ async def test_requirements_node_sets_requirements_step(
         )
     )
 
+
     result = await requirements_node(
         state_with_documents
     )
+
 
     assert (
         result["current_step"]
@@ -891,9 +949,11 @@ async def test_successful_requirements_set_completed_status(
         )
     )
 
+
     result = await requirements_node(
         state_with_documents
     )
+
 
     assert (
         result["requirements_status"]
@@ -909,9 +969,11 @@ async def test_failed_requirements_set_failed_status(
         "LLM provider timed out"
     )
 
+
     result = await requirements_node(
         state_with_documents
     )
+
 
     assert (
         result["requirements_status"]

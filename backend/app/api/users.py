@@ -10,7 +10,6 @@ are recorded in the tenant audit trail.
 from __future__ import annotations
 
 import logging
-from datetime import datetime
 from typing import Annotated
 from uuid import UUID
 
@@ -34,29 +33,22 @@ from app.api.dependencies import (
     Pagination,
     require_scoped_access,
 )
-from app.api.pagination import (
-    build_paginated_response,
-)
+from app.api.pagination import build_paginated_response
 from app.api.schemas import (
     UserResponse,
     UserRoleUpdateRequest,
     UserStatusUpdateRequest,
 )
 from app.core.exceptions import ValidationError
-from app.core.security import (
-    hash_password,
-    verify_password,
-)
+from app.core.security import password_service
 from app.repositories.audit_log_repository import (
     AuditLogRepository,
 )
-from app.repositories.user_repository import (
-    UserRepository,
-)
+from app.repositories.user_repository import UserRepository
 
 
 logger = logging.getLogger(
-    "agentic_bridge.api.users"
+    "agentic_bridge.api.users",
 )
 
 
@@ -89,18 +81,14 @@ class UserCreateRequest(BaseModel):
         max_length=100,
     )
 
-    @field_validator(
-        "role"
-    )
+    @field_validator("role")
     @classmethod
     def validate_role(
         cls,
         value: str,
     ) -> str:
         """Normalize and validate the requested role."""
-        normalized_role = (
-            value.strip().lower()
-        )
+        normalized_role = value.strip().lower()
 
         allowed_roles = {
             "owner",
@@ -113,10 +101,8 @@ class UserCreateRequest(BaseModel):
             raise ValueError(
                 "Role must be one of: "
                 + ", ".join(
-                    sorted(
-                        allowed_roles
-                    )
-                )
+                    sorted(allowed_roles),
+                ),
             )
 
         return normalized_role
@@ -165,8 +151,8 @@ async def list_users(
         object,
         Depends(
             require_scoped_access(
-                "users:read"
-            )
+                "users:read",
+            ),
         ),
     ],
     db: DatabaseSession,
@@ -203,35 +189,28 @@ async def list_users(
     )
 
     if role:
-        normalized_role = (
-            role.strip().lower()
-        )
+        normalized_role = role.strip().lower()
 
         users = [
             user
             for user in users
-            if user.role
-            == normalized_role
+            if user.role == normalized_role
         ]
 
     if is_active is not None:
         users = [
             user
             for user in users
-            if user.is_active
-            == is_active
+            if user.is_active == is_active
         ]
 
     if search:
-        normalized_search = (
-            search.strip().lower()
-        )
+        normalized_search = search.strip().lower()
 
         users = [
             user
             for user in users
-            if normalized_search
-            in user.email.lower()
+            if normalized_search in user.email.lower()
             or (
                 user.full_name
                 and normalized_search
@@ -265,23 +244,19 @@ async def create_user(
         object,
         Depends(
             require_scoped_access(
-                "users:write"
-            )
+                "users:write",
+            ),
         ),
     ],
     db: DatabaseSession,
 ) -> UserResponse:
     """Create a tenant-scoped user."""
-    normalized_email = (
-        payload.email.lower()
-    )
+    normalized_email = payload.email.lower()
 
-    existing_user = (
-        await UserRepository.get_by_email(
-            db,
-            tenant_id=principal.tenant_id,
-            email=normalized_email,
-        )
+    existing_user = await UserRepository.get_by_email(
+        db,
+        tenant_id=principal.tenant_id,
+        email=normalized_email,
     )
 
     if existing_user:
@@ -291,17 +266,15 @@ async def create_user(
         )
 
     try:
-        user = (
-            await UserRepository.create_user(
-                db,
-                tenant_id=principal.tenant_id,
-                email=normalized_email,
-                full_name=payload.full_name,
-                hashed_password=hash_password(
-                    payload.password
-                ),
-                role=payload.role,
-            )
+        user = await UserRepository.create_user(
+            db,
+            tenant_id=principal.tenant_id,
+            email=normalized_email,
+            full_name=payload.full_name,
+            hashed_password=password_service.hash_password(
+                payload.password,
+            ),
+            role=payload.role,
         )
     except ValidationError as exc:
         raise HTTPException(
@@ -329,14 +302,12 @@ async def create_user(
     logger.info(
         "User created.",
         extra={
-            "user_id": str(
-                user.id
-            ),
+            "user_id": str(user.id),
             "tenant_id": str(
-                principal.tenant_id
+                principal.tenant_id,
             ),
             "actor_id": str(
-                principal.user_id
+                principal.user_id,
             ),
             "role": user.role,
         },
@@ -363,12 +334,10 @@ async def get_current_user_profile(
     db: DatabaseSession,
 ) -> UserResponse:
     """Retrieve the authenticated user's profile."""
-    user = (
-        await UserRepository.get_by_id(
-            db,
-            record_id=principal.user_id,
-            tenant_id=principal.tenant_id,
-        )
+    user = await UserRepository.get_by_id(
+        db,
+        record_id=principal.user_id,
+        tenant_id=principal.tenant_id,
     )
 
     if not user:
@@ -397,19 +366,17 @@ async def get_user(
         object,
         Depends(
             require_scoped_access(
-                "users:read"
-            )
+                "users:read",
+            ),
         ),
     ],
     db: DatabaseSession,
 ) -> UserResponse:
     """Retrieve a tenant-scoped user."""
-    user = (
-        await UserRepository.get_by_id(
-            db,
-            record_id=user_id,
-            tenant_id=principal.tenant_id,
-        )
+    user = await UserRepository.get_by_id(
+        db,
+        record_id=user_id,
+        tenant_id=principal.tenant_id,
     )
 
     if not user:
@@ -439,19 +406,17 @@ async def update_user(
         object,
         Depends(
             require_scoped_access(
-                "users:write"
-            )
+                "users:write",
+            ),
         ),
     ],
     db: DatabaseSession,
 ) -> UserResponse:
     """Update a tenant-scoped user's profile."""
-    existing_user = (
-        await UserRepository.get_by_id(
-            db,
-            record_id=user_id,
-            tenant_id=principal.tenant_id,
-        )
+    existing_user = await UserRepository.get_by_id(
+        db,
+        record_id=user_id,
+        tenant_id=principal.tenant_id,
     )
 
     if not existing_user:
@@ -461,7 +426,7 @@ async def update_user(
         )
 
     update_data = payload.model_dump(
-        exclude_unset=True
+        exclude_unset=True,
     )
 
     if not update_data:
@@ -471,9 +436,9 @@ async def update_user(
         )
 
     if "email" in update_data:
-        normalized_email = (
-            update_data["email"].lower()
-        )
+        normalized_email = update_data[
+            "email"
+        ].lower()
 
         conflicting_user = (
             await UserRepository.get_by_email(
@@ -483,24 +448,25 @@ async def update_user(
             )
         )
 
-        if conflicting_user and conflicting_user.id != user_id:
+        if (
+            conflicting_user
+            and conflicting_user.id != user_id
+        ):
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
-                detail="A user with this email already exists.",
+                detail=(
+                    "A user with this email already exists."
+                ),
             )
 
-        update_data[
-            "email"
-        ] = normalized_email
+        update_data["email"] = normalized_email
 
     try:
-        user = (
-            await UserRepository.update_user(
-                db,
-                user_id=user_id,
-                tenant_id=principal.tenant_id,
-                update_data=update_data,
-            )
+        user = await UserRepository.update_user(
+            db,
+            user_id=user_id,
+            tenant_id=principal.tenant_id,
+            update_data=update_data,
         )
     except ValidationError as exc:
         raise HTTPException(
@@ -519,7 +485,7 @@ async def update_user(
         outcome="updated",
         metadata={
             "updated_fields": list(
-                update_data.keys()
+                update_data.keys(),
             ),
         },
     )
@@ -529,17 +495,15 @@ async def update_user(
     logger.info(
         "User updated.",
         extra={
-            "user_id": str(
-                user.id
-            ),
+            "user_id": str(user.id),
             "tenant_id": str(
-                principal.tenant_id
+                principal.tenant_id,
             ),
             "actor_id": str(
-                principal.user_id
+                principal.user_id,
             ),
             "updated_fields": list(
-                update_data.keys()
+                update_data.keys(),
             ),
         },
     )
@@ -561,8 +525,8 @@ async def delete_user(
         object,
         Depends(
             require_scoped_access(
-                "users:admin"
-            )
+                "users:admin",
+            ),
         ),
     ],
     db: DatabaseSession,
@@ -571,15 +535,15 @@ async def delete_user(
     if user_id == principal.user_id:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail="Users cannot delete their own account.",
+            detail=(
+                "Users cannot delete their own account."
+            ),
         )
 
-    existing_user = (
-        await UserRepository.get_by_id(
-            db,
-            record_id=user_id,
-            tenant_id=principal.tenant_id,
-        )
+    existing_user = await UserRepository.get_by_id(
+        db,
+        record_id=user_id,
+        tenant_id=principal.tenant_id,
     )
 
     if not existing_user:
@@ -588,12 +552,10 @@ async def delete_user(
             detail="User not found.",
         )
 
-    deleted = (
-        await UserRepository.delete_by_id(
-            db,
-            record_id=user_id,
-            tenant_id=principal.tenant_id,
-        )
+    deleted = await UserRepository.delete_by_id(
+        db,
+        record_id=user_id,
+        tenant_id=principal.tenant_id,
     )
 
     if not deleted:
@@ -621,22 +583,18 @@ async def delete_user(
     logger.info(
         "User deleted.",
         extra={
-            "user_id": str(
-                user_id
-            ),
+            "user_id": str(user_id),
             "tenant_id": str(
-                principal.tenant_id
+                principal.tenant_id,
             ),
             "actor_id": str(
-                principal.user_id
+                principal.user_id,
             ),
         },
     )
 
     return {
-        "user_id": str(
-            user_id
-        ),
+        "user_id": str(user_id),
         "deleted": True,
     }
 
@@ -662,20 +620,18 @@ async def update_user_role(
         object,
         Depends(
             require_scoped_access(
-                "users:admin"
-            )
+                "users:admin",
+            ),
         ),
     ],
     db: DatabaseSession,
 ) -> UserResponse:
     """Update a tenant-scoped user's role."""
-    user = (
-        await UserRepository.set_user_role(
-            db,
-            user_id=user_id,
-            tenant_id=principal.tenant_id,
-            role=payload.role,
-        )
+    user = await UserRepository.set_user_role(
+        db,
+        user_id=user_id,
+        tenant_id=principal.tenant_id,
+        role=payload.role,
     )
 
     if not user:
@@ -703,14 +659,12 @@ async def update_user_role(
     logger.info(
         "User role updated.",
         extra={
-            "user_id": str(
-                user.id
-            ),
+            "user_id": str(user.id),
             "tenant_id": str(
-                principal.tenant_id
+                principal.tenant_id,
             ),
             "actor_id": str(
-                principal.user_id
+                principal.user_id,
             ),
             "role": user.role,
         },
@@ -735,26 +689,29 @@ async def update_user_status(
         object,
         Depends(
             require_scoped_access(
-                "users:admin"
-            )
+                "users:admin",
+            ),
         ),
     ],
     db: DatabaseSession,
 ) -> UserResponse:
     """Activate or deactivate a tenant-scoped user."""
-    if user_id == principal.user_id and not payload.is_active:
+    if (
+        user_id == principal.user_id
+        and not payload.is_active
+    ):
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail="Users cannot deactivate their own account.",
+            detail=(
+                "Users cannot deactivate their own account."
+            ),
         )
 
-    user = (
-        await UserRepository.set_user_status(
-            db,
-            user_id=user_id,
-            tenant_id=principal.tenant_id,
-            is_active=payload.is_active,
-        )
+    user = await UserRepository.set_user_status(
+        db,
+        user_id=user_id,
+        tenant_id=principal.tenant_id,
+        is_active=payload.is_active,
     )
 
     if not user:
@@ -771,9 +728,11 @@ async def update_user_status(
         resource_type="user",
         resource_id=user.id,
         action="update_user_status",
-        outcome="active"
-        if user.is_active
-        else "inactive",
+        outcome=(
+            "active"
+            if user.is_active
+            else "inactive"
+        ),
         metadata={
             "is_active": user.is_active,
         },
@@ -784,14 +743,12 @@ async def update_user_status(
     logger.info(
         "User status updated.",
         extra={
-            "user_id": str(
-                user.id
-            ),
+            "user_id": str(user.id),
             "tenant_id": str(
-                principal.tenant_id
+                principal.tenant_id,
             ),
             "actor_id": str(
-                principal.user_id
+                principal.user_id,
             ),
             "is_active": user.is_active,
         },
@@ -820,12 +777,10 @@ async def change_current_user_password(
     db: DatabaseSession,
 ) -> dict:
     """Change the authenticated user's password."""
-    user = (
-        await UserRepository.get_by_id(
-            db,
-            record_id=principal.user_id,
-            tenant_id=principal.tenant_id,
-        )
+    user = await UserRepository.get_by_id(
+        db,
+        record_id=principal.user_id,
+        tenant_id=principal.tenant_id,
     )
 
     if not user:
@@ -834,7 +789,7 @@ async def change_current_user_password(
             detail="Authenticated user not found.",
         )
 
-    if not verify_password(
+    if not password_service.verify_password(
         payload.current_password,
         user.hashed_password,
     ):
@@ -848,8 +803,10 @@ async def change_current_user_password(
         user_id=user.id,
         tenant_id=principal.tenant_id,
         update_data={
-            "hashed_password": hash_password(
-                payload.new_password
+            "hashed_password": (
+                password_service.hash_password(
+                    payload.new_password,
+                )
             ),
         },
     )
@@ -871,18 +828,14 @@ async def change_current_user_password(
     logger.info(
         "User password changed.",
         extra={
-            "user_id": str(
-                user.id
-            ),
+            "user_id": str(user.id),
             "tenant_id": str(
-                principal.tenant_id
+                principal.tenant_id,
             ),
         },
     )
 
     return {
-        "user_id": str(
-            user.id
-        ),
+        "user_id": str(user.id),
         "password_changed": True,
     }

@@ -1,13 +1,12 @@
-"""
-Application configuration for AgenticBridge.
+"""Application configuration for AgenticBridge.
 
 This module centralizes environment-driven configuration using Pydantic
 Settings. It validates required values at startup, applies safe defaults for
 non-production environments, and never logs secrets or connection strings.
 
 Security rules:
-- Never log `SECRET_KEY`, database URLs, provider API keys, OAuth secrets, or
-  other credentials.
+- Never log ``SECRET_KEY``, database URLs, provider API keys, OAuth secrets,
+  or other credentials.
 - Use environment variables or a managed secret manager in production.
 - Require explicit production-critical settings; do not silently fall back to
   insecure defaults.
@@ -17,17 +16,21 @@ Security rules:
 from __future__ import annotations
 
 import logging
-from functools import lru_cache
-from typing import Literal
+import os
+from pathlib import Path
+from typing import Annotated, Any, Literal
 
-from pydantic import Field, PostgresDsn, RedisDsn, field_validator
+from pydantic import Field, field_validator
 from pydantic_settings import (
     BaseSettings,
+    NoDecode,
     SettingsConfigDict,
 )
 
-
 logger = logging.getLogger("agentic_bridge.core.config")
+
+# backend/app/core/config.py -> backend/.env
+_ENV_FILE = Path(__file__).resolve().parents[2] / ".env"
 
 EnvironmentName = Literal[
     "local",
@@ -44,6 +47,8 @@ LogLevelName = Literal[
     "INFO",
     "DEBUG",
 ]
+
+CommaSeparatedList = Annotated[list[str], NoDecode]
 
 
 class Settings(BaseSettings):
@@ -63,7 +68,7 @@ class Settings(BaseSettings):
 
     APP_NAME: str = "AgenticBridge"
     APP_ENV: EnvironmentName = "local"
-    APP_VERSION: str = "1.0.0"
+    APP_VERSION: str = "1.3.0"
     API_V1_PREFIX: str = "/api/v1"
 
     DEBUG: bool = False
@@ -72,15 +77,35 @@ class Settings(BaseSettings):
     LOG_JSON_FORMAT: bool = True
 
     # -------------------------------------------------------------------------
+    # API documentation
+    # -------------------------------------------------------------------------
+
+    ENABLE_DOCS: bool = True
+
+    # -------------------------------------------------------------------------
     # Security
     # -------------------------------------------------------------------------
 
     SECRET_KEY: str = Field(
         default="",
         description=(
-            "Cryptographic signing key. Required outside local/test "
-            "environments."
+            "Cryptographic signing key. Required in production."
         ),
+    )
+
+    AUTH_MODE: Literal[
+        "development",
+        "jwt",
+    ] = "development"
+
+    JWT_ALGORITHM: str = "HS256"
+    JWT_AUDIENCE: str = "agentic-bridge"
+    JWT_ISSUER: str = "agentic-bridge"
+
+    JWT_LEEWAY_SECONDS: int = Field(
+        default=30,
+        ge=0,
+        le=300,
     )
 
     ACCESS_TOKEN_EXPIRE_MINUTES: int = Field(
@@ -95,14 +120,11 @@ class Settings(BaseSettings):
         le=30,
     )
 
-    ALLOWED_ORIGINS: list[str] = Field(
-        default_factory=lambda: [
-            "http://localhost:3000",
-            "http://127.0.0.1:3000",
-        ],
+    ALLOWED_ORIGINS: CommaSeparatedList = Field(
+        default_factory=list,
     )
 
-    TRUSTED_HOSTS: list[str] = Field(
+    TRUSTED_HOSTS: CommaSeparatedList = Field(
         default_factory=lambda: ["*"],
     )
 
@@ -111,9 +133,12 @@ class Settings(BaseSettings):
     # -------------------------------------------------------------------------
 
     DATABASE_URL: str = Field(
-        default="postgresql+asyncpg://agentic:agentic@localhost:5432/agentic_bridge",
+        default=(
+            "postgresql+asyncpg://agentic:agentic"
+            "@localhost:5432/agentic_bridge"
+        ),
         description=(
-            "Async SQLAlchemy database URL. Required in production."
+            "PostgreSQL database URL. Required in production."
         ),
     )
 
@@ -305,15 +330,8 @@ class Settings(BaseSettings):
         le=500 * 1024 * 1024,
     )
 
-    ALLOWED_UPLOAD_EXTENSIONS: list[str] = Field(
-        default_factory=lambda: [
-            ".pdf",
-            ".docx",
-            ".txt",
-            ".md",
-            ".csv",
-            ".json",
-        ],
+    ALLOWED_UPLOAD_EXTENSIONS: CommaSeparatedList = Field(
+        default_factory=list,
     )
 
     DOCUMENT_STORAGE_BACKEND: Literal[
@@ -338,9 +356,7 @@ class Settings(BaseSettings):
     # -------------------------------------------------------------------------
 
     OTEL_ENABLED: bool = False
-
     OTEL_EXPORTER_OTLP_ENDPOINT: str | None = None
-
     OTEL_SERVICE_NAME: str = "agentic-bridge"
 
     SENTRY_DSN: str | None = None
@@ -351,11 +367,16 @@ class Settings(BaseSettings):
     # Validation
     # -------------------------------------------------------------------------
 
-    @field_validator("ALLOWED_ORIGINS", "TRUSTED_HOSTS", mode="before")
+    @field_validator(
+        "ALLOWED_ORIGINS",
+        "TRUSTED_HOSTS",
+        "ALLOWED_UPLOAD_EXTENSIONS",
+        mode="before",
+    )
     @classmethod
     def parse_comma_separated_list(
         cls,
-        value: str | list[str] | None,
+        value: str | list[str] | tuple[str, ...] | None,
     ) -> list[str]:
         """Parse comma-separated environment values into lists."""
         if value is None or value == "":
@@ -368,79 +389,74 @@ class Settings(BaseSettings):
                 if item.strip()
             ]
 
-        if isinstance(value, list):
+        if isinstance(value, (list, tuple)):
             return [
                 str(item).strip()
                 for item in value
                 if str(item).strip()
             ]
 
-        raise ValueError("Expected a comma-separated string or list.")
+        raise ValueError(
+            "Expected a comma-separated string or list."
+        )
 
-    @field_validator("ALLOWED_UPLOAD_EXTENSIONS", mode="before")
+    @field_validator(
+        "ALLOWED_UPLOAD_EXTENSIONS",
+        mode="after",
+    )
     @classmethod
     def normalize_upload_extensions(
         cls,
-        value: str | list[str] | None,
+        value: list[str],
     ) -> list[str]:
         """Normalize upload extensions to lowercase with leading dots."""
-        if value is None or value == "":
-            return []
+        normalized: list[str] = []
 
-        if isinstance(value, str):
-            raw_extensions = [
-                item.strip()
-                for item in value.split(",")
-                if item.strip()
-            ]
-        elif isinstance(value, list):
-            raw_extensions = [
-                str(item).strip()
-                for item in value
-                if str(item).strip()
-            ]
-        else:
-            raise ValueError(
-                "Expected a comma-separated string or list of extensions."
-            )
-
-        normalized_extensions: list[str] = []
-
-        for extension in raw_extensions:
+        for extension in value:
             normalized_extension = extension.lower()
 
             if not normalized_extension.startswith("."):
                 normalized_extension = f".{normalized_extension}"
 
-            if normalized_extension not in normalized_extensions:
-                normalized_extensions.append(normalized_extension)
+            if normalized_extension not in normalized:
+                normalized.append(normalized_extension)
 
-        return normalized_extensions
+        return normalized
 
     @field_validator("DATABASE_URL")
     @classmethod
-    def validate_database_url(cls, value: str) -> str:
-        """Validate the async database URL."""
+    def validate_database_url(
+        cls,
+        value: str,
+    ) -> str:
+        """Validate that the database URL uses a supported database driver."""
         normalized_url = value.strip()
 
         if not normalized_url:
             raise ValueError("DATABASE_URL is required.")
 
-        if not normalized_url.startswith(
-            (
-                "postgresql+asyncpg://",
-                "postgresql://",
-            )
-        ):
+        if normalized_url.startswith("sqlite+aiosqlite://"):
+            return normalized_url
+
+        supported_prefixes = (
+            "postgresql://",
+            "postgresql+asyncpg://",
+            "postgresql+psycopg://",
+        )
+
+        if not normalized_url.startswith(supported_prefixes):
             raise ValueError(
-                "DATABASE_URL must use PostgreSQL with the asyncpg driver."
+                "DATABASE_URL must use a supported PostgreSQL URL."
             )
 
         return normalized_url
 
     @field_validator("REDIS_URL")
     @classmethod
-    def validate_redis_url(cls, value: str) -> str:
+    def validate_redis_url(
+        cls,
+        value: str,
+    ) -> str:
         """Validate the Redis connection URL."""
         normalized_url = value.strip()
 
@@ -461,15 +477,12 @@ class Settings(BaseSettings):
 
     @field_validator("SECRET_KEY")
     @classmethod
-    def validate_secret_key(cls, value: str) -> str:
-        """
-        Validate the application signing key.
-
-        A non-empty key is required outside local and test environments.
-        """
-        normalized_key = value.strip()
-
-        return normalized_key
+    def validate_secret_key(
+        cls,
+        value: str,
+    ) -> str:
+        """Normalize the signing key without applying production-only rules."""
+        return value.strip()
 
     @field_validator("WORKFLOW_CHECKPOINT_DATABASE_URL")
     @classmethod
@@ -488,15 +501,48 @@ class Settings(BaseSettings):
 
         if not normalized_url.startswith(
             (
-                "postgresql+asyncpg://",
                 "postgresql://",
+                "postgresql+asyncpg://",
+                "postgresql+psycopg://",
             )
         ):
             raise ValueError(
-                "WORKFLOW_CHECKPOINT_DATABASE_URL must use PostgreSQL."
+                "WORKFLOW_CHECKPOINT_DATABASE_URL must use a supported "
+                "PostgreSQL URL."
             )
 
         return normalized_url
+
+    # -------------------------------------------------------------------------
+    # Safe representation
+    # -------------------------------------------------------------------------
+
+    def __repr__(self) -> str:
+        """Return a representation that never exposes credentials."""
+        return (
+            f"{self.__class__.__name__}("
+            f"app_name={self.APP_NAME!r}, "
+            f"app_env={self.APP_ENV!r}, "
+            f"app_version={self.APP_VERSION!r}, "
+            f"debug={self.DEBUG!r}, "
+            f"log_level={self.LOG_LEVEL!r}, "
+            f"auth_mode={self.AUTH_MODE!r}, "
+            f"database_configured={bool(self.DATABASE_URL)!r}, "
+            f"redis_configured={bool(self.REDIS_URL)!r}, "
+            f"workflow_checkpoint_backend="
+            f"{self.WORKFLOW_CHECKPOINT_BACKEND!r}, "
+            f"workflow_checkpoint_database_configured="
+            f"{bool(self.WORKFLOW_CHECKPOINT_DATABASE_URL)!r}, "
+            f"default_llm_provider={self.DEFAULT_LLM_PROVIDER!r}, "
+            f"embedding_provider={self.EMBEDDING_PROVIDER!r}, "
+            f"embedding_model={self.EMBEDDING_MODEL!r}, "
+            f"document_storage_backend="
+            f"{self.DOCUMENT_STORAGE_BACKEND!r})"
+        )
+
+    def __str__(self) -> str:
+        """Return a string representation that never exposes credentials."""
+        return self.__repr__()
 
     # -------------------------------------------------------------------------
     # Derived properties
@@ -530,10 +576,7 @@ class Settings(BaseSettings):
 
         return None
 
-    def get_llm_api_key(
-        self,
-        provider: str,
-    ) -> str | None:
+    def get_llm_api_key(self, provider: str) -> str:
         """
         Return the configured API key for an LLM provider.
 
@@ -541,10 +584,11 @@ class Settings(BaseSettings):
             provider: LLM provider name.
 
         Returns:
-            The provider API key or `None`.
+            The provider API key.
 
         Raises:
-            ValueError: If the provider is unsupported.
+            ValueError: If the provider is unsupported or its API key is
+                missing.
         """
         provider_keys = {
             "openai": self.OPENAI_API_KEY,
@@ -558,14 +602,21 @@ class Settings(BaseSettings):
                 f"Unsupported LLM provider '{provider}'."
             )
 
-        return provider_keys[provider]
+        api_key = provider_keys[provider]
+
+        if not api_key:
+            raise ValueError(
+                f"API key for LLM provider '{provider}' is required."
+            )
+
+        return api_key
 
     def get_safe_startup_diagnostics(self) -> dict[str, object]:
         """
         Return non-sensitive startup diagnostics.
 
-        Never include credentials, database URLs, API keys, or provider secrets
-        in the returned dictionary.
+        Never include credentials, database URLs, API keys, or provider
+        secrets in the returned dictionary.
         """
         return {
             "app_name": self.APP_NAME,
@@ -573,6 +624,7 @@ class Settings(BaseSettings):
             "app_version": self.APP_VERSION,
             "debug": self.DEBUG,
             "log_level": self.LOG_LEVEL,
+            "auth_mode": self.AUTH_MODE,
             "database_configured": bool(self.DATABASE_URL),
             "redis_configured": bool(self.REDIS_URL),
             "workflow_checkpoint_backend": (
@@ -608,6 +660,17 @@ class Settings(BaseSettings):
                 "SECRET_KEY must be at least 32 characters in production."
             )
 
+        if self.SECRET_KEY.lower() in {
+            "changeme",
+            "change-me",
+            "secret",
+            "secretkey",
+            "your-secret-key",
+        }:
+            errors.append(
+                "SECRET_KEY must not use a placeholder value in production."
+            )
+
         if self.DEBUG:
             errors.append("DEBUG must be disabled in production.")
 
@@ -616,52 +679,75 @@ class Settings(BaseSettings):
                 "TRUSTED_HOSTS must not contain '*' in production."
             )
 
-        if not self.WORKFLOW_CHECKPOINT_DATABASE_URL:
+        if self.WORKFLOW_CHECKPOINT_BACKEND == "memory":
             errors.append(
-                "WORKFLOW_CHECKPOINT_DATABASE_URL is required when using "
-                "PostgreSQL workflow checkpointing."
+                "WORKFLOW_CHECKPOINT_BACKEND must not use 'memory' "
+                "in production."
             )
 
-        if self.DEFAULT_LLM_PROVIDER == "openai" and not self.OPENAI_API_KEY:
+        if not self.WORKFLOW_CHECKPOINT_DATABASE_URL:
+            errors.append(
+                "WORKFLOW_CHECKPOINT_DATABASE_URL is required in production."
+            )
+
+        if (
+            self.DEFAULT_LLM_PROVIDER == "openai"
+            and not self.OPENAI_API_KEY
+        ):
             errors.append(
                 "OPENAI_API_KEY is required when OpenAI is the default "
                 "LLM provider."
             )
 
-        if self.DEFAULT_LLM_PROVIDER == "anthropic" and (
-            not self.ANTHROPIC_API_KEY
+        if (
+            self.DEFAULT_LLM_PROVIDER == "anthropic"
+            and not self.ANTHROPIC_API_KEY
         ):
             errors.append(
-                "ANTHROPIC_API_KEY is required when Anthropic is the default "
-                "LLM provider."
+                "ANTHROPIC_API_KEY is required when Anthropic is the "
+                "default LLM provider."
             )
 
-        if self.DEFAULT_LLM_PROVIDER == "google" and not self.GOOGLE_API_KEY:
+        if (
+            self.DEFAULT_LLM_PROVIDER == "google"
+            and not self.GOOGLE_API_KEY
+        ):
             errors.append(
                 "GOOGLE_API_KEY is required when Google is the default "
                 "LLM provider."
             )
 
-        if self.DEFAULT_LLM_PROVIDER == "azure_openai" and (
-            not self.AZURE_OPENAI_API_KEY
-            or not self.AZURE_OPENAI_ENDPOINT
-            or not self.AZURE_OPENAI_DEPLOYMENT_NAME
+        if (
+            self.DEFAULT_LLM_PROVIDER == "azure_openai"
+            and (
+                not self.AZURE_OPENAI_API_KEY
+                or not self.AZURE_OPENAI_ENDPOINT
+                or not self.AZURE_OPENAI_DEPLOYMENT_NAME
+            )
         ):
             errors.append(
                 "Azure OpenAI requires AZURE_OPENAI_API_KEY, "
-                "AZURE_OPENAI_ENDPOINT, and AZURE_OPENAI_DEPLOYMENT_NAME."
+                "AZURE_OPENAI_ENDPOINT, and "
+                "AZURE_OPENAI_DEPLOYMENT_NAME."
             )
 
-        if self.DOCUMENT_STORAGE_BACKEND == "s3" and (
-            not self.S3_BUCKET_NAME or not self.S3_REGION
+        if (
+            self.DOCUMENT_STORAGE_BACKEND == "s3"
+            and (
+                not self.S3_BUCKET_NAME
+                or not self.S3_REGION
+            )
         ):
             errors.append(
                 "S3 document storage requires S3_BUCKET_NAME and S3_REGION."
             )
 
-        if self.DOCUMENT_STORAGE_BACKEND == "azure_blob" and (
-            not self.AZURE_STORAGE_ACCOUNT_NAME
-            or not self.AZURE_STORAGE_CONTAINER_NAME
+        if (
+            self.DOCUMENT_STORAGE_BACKEND == "azure_blob"
+            and (
+                not self.AZURE_STORAGE_ACCOUNT_NAME
+                or not self.AZURE_STORAGE_CONTAINER_NAME
+            )
         ):
             errors.append(
                 "Azure Blob document storage requires "
@@ -669,8 +755,9 @@ class Settings(BaseSettings):
                 "AZURE_STORAGE_CONTAINER_NAME."
             )
 
-        if self.DOCUMENT_STORAGE_BACKEND == "gcs" and (
-            not self.GCS_BUCKET_NAME
+        if (
+            self.DOCUMENT_STORAGE_BACKEND == "gcs"
+            and not self.GCS_BUCKET_NAME
         ):
             errors.append(
                 "GCS document storage requires GCS_BUCKET_NAME."
@@ -678,19 +765,35 @@ class Settings(BaseSettings):
 
         if errors:
             raise ValueError(
-                "Invalid production configuration: " + "; ".join(errors)
+                "Invalid production configuration: "
+                + "; ".join(errors)
             )
 
 
-@lru_cache
+def _is_test_run() -> bool:
+    """Return whether the process is running under the test environment."""
+    return (
+        os.getenv("ENVIRONMENT") == "test"
+        or os.getenv("APP_ENV") == "test"
+    )
+
+
 def get_settings() -> Settings:
     """
-    Return cached application settings.
+    Return the current application settings.
+
+    Settings are intentionally not cached so environment changes made during
+    tests or process startup are reflected on the next call.
+
+    Test runs never read the local ``.env`` file, so developer secrets cannot
+    leak into tests. All other runs load ``backend/.env`` in addition to the
+    process environment, with real environment variables taking precedence.
 
     Returns:
         The validated application settings instance.
     """
-    settings = Settings()
+    env_file = None if _is_test_run() else _ENV_FILE
+    settings = Settings(_env_file=env_file)
 
     if settings.is_production:
         settings.validate_production_configuration()
@@ -703,4 +806,11 @@ def get_settings() -> Settings:
     return settings
 
 
-settings = get_settings()
+def __getattr__(name: str) -> Any:
+    """Provide a lazy module-level settings snapshot for legacy imports."""
+    if name == "settings":
+        return get_settings()
+
+    raise AttributeError(
+        f"module {__name__!r} has no attribute {name!r}"
+    )

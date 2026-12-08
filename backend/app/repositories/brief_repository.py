@@ -1,5 +1,9 @@
 """
 Brief repository.
+
+This module provides tenant-scoped persistence operations for creative
+briefs. It owns database access only; workflow rules, authorization policy,
+and provider integrations belong in services or graph nodes.
 """
 
 from __future__ import annotations
@@ -13,7 +17,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.exceptions import ValidationError
-from app.models.brief_model import BriefModel
+from app.models.brief import Brief
 from app.repositories.base_repository import BaseRepository
 
 
@@ -23,11 +27,17 @@ logger = logging.getLogger(
 
 
 class BriefRepository(
-    BaseRepository[BriefModel]
+    BaseRepository[Brief]
 ):
-    """Tenant-scoped persistence for product briefs."""
+    """
+    Tenant-scoped persistence for product briefs.
 
-    model = BriefModel
+    The repository uses the existing `Brief` ORM model. Brief metadata is
+    exposed through `brief_metadata`, which SQLAlchemy maps to the underlying
+    `metadata` database column.
+    """
+
+    model = Brief
 
     @classmethod
     async def create_brief(
@@ -40,8 +50,24 @@ class BriefRepository(
         metadata: Optional[
             Dict[str, Any]
         ] = None,
-    ) -> BriefModel:
-        """Create a tenant-scoped brief."""
+    ) -> Brief:
+        """
+        Create a tenant-scoped brief.
+
+        Args:
+            db: Active asynchronous database session.
+            tenant_id: Tenant that owns the brief.
+            created_by: User or service creating the brief.
+            title: Human-readable brief title.
+            raw_brief_text: Unstructured brief content.
+            metadata: Optional non-sensitive operational metadata.
+
+        Returns:
+            The persisted `Brief` record.
+
+        Raises:
+            ValidationError: If an input value is invalid.
+        """
         normalized_tenant_id = (
             cls.normalize_uuid(
                 tenant_id,
@@ -61,6 +87,7 @@ class BriefRepository(
             required=True,
             max_length=300,
         )
+
         raw_brief_text = cls.normalize_text(
             raw_brief_text,
             "raw_brief_text",
@@ -75,17 +102,12 @@ class BriefRepository(
                 "metadata must be a dictionary."
             )
 
-        db_record = BriefModel(
-            tenant_id=str(
-                normalized_tenant_id
-            ),
-            created_by=str(
-                normalized_created_by
-            ),
+        db_record = Brief(
+            tenant_id=normalized_tenant_id,
+            created_by=normalized_created_by,
             title=title,
             raw_brief_text=raw_brief_text,
-            metadata=metadata or {},
-            status="active",
+            brief_metadata=metadata or {},
         )
 
         db.add(db_record)
@@ -112,8 +134,19 @@ class BriefRepository(
         db: AsyncSession,
         brief_id: str | UUID,
         tenant_id: str | UUID,
-    ) -> Optional[BriefModel]:
-        """Retrieve a tenant-scoped brief."""
+    ) -> Optional[Brief]:
+        """
+        Retrieve a tenant-scoped brief by ID.
+
+        Args:
+            db: Active asynchronous database session.
+            brief_id: Brief identifier.
+            tenant_id: Tenant that owns the brief.
+
+        Returns:
+            The matching brief, or `None` when it does not exist or belongs
+            to another tenant.
+        """
         return await cls.get_by_id(
             db,
             record_id=brief_id,
@@ -129,24 +162,41 @@ class BriefRepository(
         limit: int = 20,
         search_term: Optional[str] = None,
     ) -> tuple[
-        list[BriefModel], int
+        list[Brief], int
     ]:
-        """List tenant-scoped briefs with optional title search."""
+        """
+        List tenant-scoped briefs with optional title search.
+
+        Args:
+            db: Active asynchronous database session.
+            tenant_id: Tenant that owns the briefs.
+            skip: Number of records to skip.
+            limit: Maximum number of records to return.
+            search_term: Optional case-insensitive title search term.
+
+        Returns:
+            A tuple containing the matching briefs and total record count.
+
+        Raises:
+            ValidationError: If pagination or search input is invalid.
+        """
         normalized_tenant_id = (
             cls.normalize_uuid(
                 tenant_id,
                 "tenant_id",
             )
         )
+
         normalized_skip, normalized_limit = (
             cls.normalize_pagination(
-                skip, limit
+                skip,
+                limit,
             )
         )
 
         filters = [
             cls.model.tenant_id
-            == str(normalized_tenant_id)
+            == normalized_tenant_id,
         ]
 
         if search_term:
@@ -165,37 +215,40 @@ class BriefRepository(
                 )
             )
 
-        count_stmt = (
+        count_statement = (
             select(func.count())
             .select_from(cls.model)
             .where(*filters)
         )
 
-        total_result = await db.execute(
-            count_stmt
-        )
-        total_count = (
-            total_result.scalar_one()
+        count_result = await db.execute(
+            count_statement
         )
 
-        list_stmt = (
+        total_count = (
+            count_result.scalar_one()
+        )
+
+        list_statement = (
             select(cls.model)
             .where(*filters)
             .order_by(
-                cls.model.created_at.desc()
+                cls.model.created_at.desc(),
+                cls.model.id.desc(),
             )
             .offset(normalized_skip)
             .limit(normalized_limit)
         )
 
-        result = await db.execute(
-            list_stmt
+        list_result = await db.execute(
+            list_statement
         )
 
-        return (
-            list(result.scalars().all()),
-            total_count,
+        briefs = list(
+            list_result.scalars().all()
         )
+
+        return briefs, total_count
 
     @classmethod
     async def update_brief(
@@ -210,8 +263,28 @@ class BriefRepository(
         metadata: Optional[
             Dict[str, Any]
         ] = None,
-    ) -> Optional[BriefModel]:
-        """Update a tenant-scoped brief."""
+    ) -> Optional[Brief]:
+        """
+        Update a tenant-scoped brief.
+
+        Only supplied fields are changed. Passing `None` for an optional field
+        does not clear its existing value.
+
+        Args:
+            db: Active asynchronous database session.
+            brief_id: Brief identifier.
+            tenant_id: Tenant that owns the brief.
+            title: Optional replacement title.
+            raw_brief_text: Optional replacement brief content.
+            metadata: Optional replacement metadata dictionary.
+
+        Returns:
+            The updated brief, or `None` when it does not exist or belongs
+            to another tenant.
+
+        Raises:
+            ValidationError: If an input value is invalid.
+        """
         record = await cls.get_by_id(
             db,
             record_id=brief_id,
@@ -249,7 +322,7 @@ class BriefRepository(
                     "metadata must be a dictionary."
                 )
 
-            record.metadata = metadata
+            record.brief_metadata = metadata
 
         record.updated_at = datetime.now(
             timezone.utc
@@ -257,6 +330,18 @@ class BriefRepository(
 
         await db.flush()
         await db.refresh(record)
+
+        logger.info(
+            "Updated brief record.",
+            extra={
+                "brief_id": str(
+                    record.id
+                ),
+                "tenant_id": str(
+                    record.tenant_id
+                ),
+            },
+        )
 
         return record
 
@@ -266,8 +351,19 @@ class BriefRepository(
         db: AsyncSession,
         brief_id: str | UUID,
         tenant_id: str | UUID,
-    ) -> Optional[BriefModel]:
-        """Archive a tenant-scoped brief."""
+    ) -> Optional[Brief]:
+        """
+        Archive a tenant-scoped brief.
+
+        Args:
+            db: Active asynchronous database session.
+            brief_id: Brief identifier.
+            tenant_id: Tenant that owns the brief.
+
+        Returns:
+            The archived brief, or `None` when it does not exist or belongs
+            to another tenant.
+        """
         record = await cls.get_by_id(
             db,
             record_id=brief_id,
@@ -284,5 +380,17 @@ class BriefRepository(
 
         await db.flush()
         await db.refresh(record)
+
+        logger.info(
+            "Archived brief record.",
+            extra={
+                "brief_id": str(
+                    record.id
+                ),
+                "tenant_id": str(
+                    record.tenant_id
+                ),
+            },
+        )
 
         return record

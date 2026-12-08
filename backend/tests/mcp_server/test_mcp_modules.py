@@ -21,17 +21,17 @@ from app.core.exceptions import (
     RateLimitError,
     ValidationError,
 )
-from app.mcp_server.auth import (
+from mcp_server.auth import (
     MCPPrincipal,
     build_principal_from_claims,
     ensure_tenant_access,
     get_authenticated_principal,
     require_scope,
 )
-from app.mcp_server.context import create_request_context
-from app.mcp_server.errors import build_error_response
-from app.mcp_server.rate_limit import MCPRateLimiter
-from app.mcp_server.schemas import (
+from mcp_server.context import create_request_context
+from mcp_server.errors import build_error_response
+from mcp_server.rate_limit import MCPRateLimiter
+from mcp_server.schemas import (
     WorkflowReviewRequest,
     WorkflowStartRequest,
 )

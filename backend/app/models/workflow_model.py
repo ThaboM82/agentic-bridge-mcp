@@ -1,4 +1,4 @@
-"""
+﻿"""
 Workflow execution database models.
 
 These models track tenant-scoped autonomous agentic workflow executions,
@@ -24,7 +24,7 @@ from sqlalchemy import (
     UniqueConstraint,
     func,
 )
-from sqlalchemy.dialects.postgresql import JSONB
+from app.models.base import JSONB
 from sqlalchemy.dialects.postgresql import UUID as PGUUID
 from sqlalchemy.orm import (
     Mapped,

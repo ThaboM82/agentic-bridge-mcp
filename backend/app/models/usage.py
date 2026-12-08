@@ -1,4 +1,4 @@
-"""
+﻿"""
 Usage-metering, quota, rate-card, allocation, and audit database models.
 
 These models support tenant-scoped AI usage metering, cost estimation, quota
@@ -24,7 +24,7 @@ from sqlalchemy import (
     UniqueConstraint,
     func,
 )
-from sqlalchemy.dialects.postgresql import JSONB
+from app.models.base import JSONB
 from sqlalchemy.dialects.postgresql import UUID as PGUUID
 from sqlalchemy.orm import (
     Mapped,
@@ -196,9 +196,8 @@ class UsageEvent(UUIDPrimaryKeyMixin, Base):
 
     status: Mapped[str] = mapped_column(
         String(50),
-        default="completed",
+        default="received",
         nullable=False,
-        index=True,
     )
 
     error_message: Mapped[str | None] = mapped_column(
@@ -832,6 +831,10 @@ class UsageAllocation(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         back_populates="allocations",
     )
 
+    # -------------------------------------------------------------------------
+    # Indexes
+    # -------------------------------------------------------------------------
+
     __table_args__ = (
         Index(
             "ix_usage_allocations_tenant_type",
@@ -982,6 +985,10 @@ class UsageRollup(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         nullable=False,
     )
 
+    # -------------------------------------------------------------------------
+    # Indexes
+    # -------------------------------------------------------------------------
+
     __table_args__ = (
         UniqueConstraint(
             "tenant_id",
@@ -1094,6 +1101,10 @@ class UsageAuditEvent(UUIDPrimaryKeyMixin, Base):
         back_populates="audit_events",
     )
 
+    # -------------------------------------------------------------------------
+    # Indexes
+    # -------------------------------------------------------------------------
+
     __table_args__ = (
         Index(
             "ix_usage_audit_events_tenant_time",
@@ -1121,10 +1132,16 @@ class UsageAuditEvent(UUIDPrimaryKeyMixin, Base):
         )
 
 
+# Compatibility alias for repositories and legacy callers that refer to the
+# individual usage-event model as `UsageModel`.
+UsageModel = UsageEvent
+
+
 __all__ = [
     "UsageAllocation",
     "UsageAuditEvent",
     "UsageEvent",
+    "UsageModel",
     "UsageQuota",
     "UsageRateCard",
     "UsageRollup",

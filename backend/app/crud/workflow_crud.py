@@ -1,5 +1,4 @@
-"""
-CRUD operations for workflow executions.
+"""CRUD operations for workflow executions.
 
 This module owns all direct persistence operations for workflow execution
 records. API routes and services should not construct SQLAlchemy queries
@@ -11,7 +10,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Sequence
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID
 
@@ -34,7 +33,6 @@ from app.schemas.workflow_schema import (
     WorkflowExecutionCreate,
     WorkflowExecutionUpdate,
 )
-
 
 logger = logging.getLogger("agentic_bridge.crud.workflow")
 
@@ -63,6 +61,23 @@ TERMINAL_STATUSES: frozenset[JobStatus] = frozenset(
     }
 )
 
+_WORKFLOW_STATUSES: dict[str, JobStatus] = {
+    "queued": JobStatus.QUEUED,
+    "processing": JobStatus.PROCESSING,
+    "completed": JobStatus.COMPLETED,
+    "failed": JobStatus.FAILED,
+    "cancelled": JobStatus.CANCELLED,
+}
+
+_WORKFLOW_STEPS: dict[str, WorkflowStep] = {
+    "initialized": WorkflowStep.INITIALIZED,
+    "ingestion": WorkflowStep.INGESTION,
+    "requirements": WorkflowStep.REQUIREMENTS,
+    "design": WorkflowStep.DESIGN,
+    "validation": WorkflowStep.VALIDATION,
+    "review": WorkflowStep.REVIEW,
+}
+
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -75,40 +90,52 @@ def _parse_workflow_id(workflow_id: str | UUID) -> UUID:
         return workflow_id
 
     if not isinstance(workflow_id, str) or not workflow_id.strip():
-        raise ValidationError("workflow_id must be a non-empty string.")
+        raise ValidationError("workflow_id must be a valid UUID.")
 
     try:
-        return UUID(workflow_id)
-    except ValueError as exc:
+        return UUID(workflow_id.strip())
+    except (ValueError, TypeError) as exc:
         raise ValidationError("workflow_id must be a valid UUID.") from exc
 
 
 def _validate_status(status: str | JobStatus | None) -> JobStatus | None:
-    """Validate and normalize a workflow status value."""
+    """Validate and normalize an optional workflow status value."""
     if status is None:
         return None
 
-    try:
-        return JobStatus(status)
-    except ValueError as exc:
-        raise ValidationError(
-            f"Unsupported workflow status: {status}."
-        ) from exc
+    if isinstance(status, JobStatus):
+        return status
+
+    if not isinstance(status, str):
+        raise ValidationError(f"Unsupported workflow status: {status}.")
+
+    normalized_status = status.strip().lower()
+
+    if normalized_status not in _WORKFLOW_STATUSES:
+        raise ValidationError(f"Unsupported workflow status: {status}.")
+
+    return _WORKFLOW_STATUSES[normalized_status]
 
 
 def _validate_workflow_step(
     workflow_step: str | WorkflowStep | None,
 ) -> WorkflowStep | None:
-    """Validate and normalize a workflow step value."""
+    """Validate and normalize an optional workflow step value."""
     if workflow_step is None:
         return None
 
-    try:
-        return WorkflowStep(workflow_step)
-    except ValueError as exc:
-        raise ValidationError(
-            f"Unsupported workflow step: {workflow_step}."
-        ) from exc
+    if isinstance(workflow_step, WorkflowStep):
+        return workflow_step
+
+    if not isinstance(workflow_step, str):
+        raise ValidationError(f"Unsupported workflow step: {workflow_step}.")
+
+    normalized_step = workflow_step.strip().lower()
+
+    if normalized_step not in _WORKFLOW_STEPS:
+        raise ValidationError(f"Unsupported workflow step: {workflow_step}.")
+
+    return _WORKFLOW_STEPS[normalized_step]
 
 
 def _apply_update_fields(
@@ -175,7 +202,7 @@ async def create_workflow_execution(
 
         logger.exception(
             "workflow_execution_create_integrity_error",
-            workflow_name=obj_in.workflow_name,
+            extra={"workflow_name": obj_in.workflow_name},
         )
 
         raise DatabaseIntegrityError(
@@ -187,7 +214,7 @@ async def create_workflow_execution(
 
         logger.exception(
             "workflow_execution_create_failed",
-            workflow_name=obj_in.workflow_name,
+            extra={"workflow_name": obj_in.workflow_name},
         )
 
         raise PersistenceError(
@@ -198,10 +225,12 @@ async def create_workflow_execution(
 
     logger.info(
         "workflow_execution_created",
-        workflow_id=str(db_obj.id),
-        workflow_name=db_obj.workflow_name,
-        status=db_obj.status,
-        current_step=db_obj.current_step,
+        extra={
+            "workflow_id": str(db_obj.id),
+            "workflow_name": db_obj.workflow_name,
+            "status": db_obj.status,
+            "current_step": db_obj.current_step,
+        },
     )
 
     return db_obj
@@ -247,12 +276,13 @@ async def get_workflow_execution_or_404(
     Use this in API routes and services where a missing workflow is a client
     error rather than an expected empty result.
     """
-    workflow = await get_workflow_execution(db, workflow_id)
+    workflow_uuid = _parse_workflow_id(workflow_id)
+    workflow = await get_workflow_execution(db, workflow_uuid)
 
     if workflow is None:
         raise WorkflowNotFoundError(
-            "Workflow execution was not found.",
-            details={"workflow_id": str(workflow_id)},
+            f"Workflow execution was not found: {workflow_uuid}",
+            details={"workflow_id": str(workflow_uuid)},
         )
 
     return workflow
@@ -429,12 +459,20 @@ async def update_workflow_execution(
     update_data = obj_in.model_dump(exclude_unset=True)
 
     if "status" in update_data:
-        update_data["status"] = _validate_status(update_data["status"]).value
+        safe_status = _validate_status(update_data["status"])
+
+        if safe_status is None:
+            raise ValidationError("Workflow status is required.")
+
+        update_data["status"] = safe_status.value
 
     if "current_step" in update_data:
-        update_data["current_step"] = _validate_workflow_step(
-            update_data["current_step"]
-        ).value
+        safe_step = _validate_workflow_step(update_data["current_step"])
+
+        if safe_step is None:
+            raise ValidationError("Workflow step is required.")
+
+        update_data["current_step"] = safe_step.value
 
     _apply_update_fields(db_obj, update_data)
 
@@ -447,7 +485,7 @@ async def update_workflow_execution(
 
         logger.exception(
             "workflow_execution_update_integrity_error",
-            workflow_id=str(db_obj.id),
+            extra={"workflow_id": str(db_obj.id)},
         )
 
         raise DatabaseIntegrityError(
@@ -459,7 +497,7 @@ async def update_workflow_execution(
 
         logger.exception(
             "workflow_execution_update_failed",
-            workflow_id=str(db_obj.id),
+            extra={"workflow_id": str(db_obj.id)},
         )
 
         raise PersistenceError(
@@ -470,10 +508,12 @@ async def update_workflow_execution(
 
     logger.info(
         "workflow_execution_updated",
-        workflow_id=str(db_obj.id),
-        status=db_obj.status,
-        current_step=db_obj.current_step,
-        updated_fields=sorted(update_data),
+        extra={
+            "workflow_id": str(db_obj.id),
+            "status": db_obj.status,
+            "current_step": db_obj.current_step,
+            "updated_fields": sorted(update_data),
+        },
     )
 
     return db_obj
@@ -510,7 +550,7 @@ async def update_workflow_status(
         values["current_error"] = current_error
 
     if safe_status in TERMINAL_STATUSES:
-        values["completed_at"] = datetime.utcnow()
+        values["completed_at"] = datetime.now(UTC)
 
     result = await db.execute(
         update(WorkflowExecutionModel)
@@ -523,8 +563,9 @@ async def update_workflow_status(
 
     if updated_workflow is None:
         await db.rollback()
+
         raise WorkflowNotFoundError(
-            "Workflow execution was not found.",
+            f"Workflow execution was not found: {workflow_uuid}",
             details={"workflow_id": str(workflow_uuid)},
         )
 
@@ -535,9 +576,11 @@ async def update_workflow_status(
 
     logger.info(
         "workflow_status_updated",
-        workflow_id=str(updated_workflow.id),
-        status=updated_workflow.status,
-        current_step=updated_workflow.current_step,
+        extra={
+            "workflow_id": str(updated_workflow.id),
+            "status": updated_workflow.status,
+            "current_step": updated_workflow.current_step,
+        },
     )
 
     return updated_workflow
@@ -564,7 +607,7 @@ async def append_workflow_log(
     """
     workflow = await get_workflow_execution_or_404(db, workflow_id)
 
-    if not message.strip():
+    if not isinstance(message, str) or not message.strip():
         raise ValidationError("Workflow log message cannot be empty.")
 
     safe_level = level.strip().upper()
@@ -586,7 +629,7 @@ async def append_workflow_log(
 
         logger.exception(
             "workflow_log_append_failed",
-            workflow_id=str(workflow.id),
+            extra={"workflow_id": str(workflow.id)},
         )
 
         raise PersistenceError(
@@ -625,7 +668,7 @@ async def delete_workflow_execution(
 
         logger.exception(
             "workflow_execution_delete_integrity_error",
-            workflow_id=workflow_id,
+            extra={"workflow_id": workflow_id},
         )
 
         raise DatabaseIntegrityError(
@@ -637,7 +680,7 @@ async def delete_workflow_execution(
 
         logger.exception(
             "workflow_execution_delete_failed",
-            workflow_id=workflow_id,
+            extra={"workflow_id": workflow_id},
         )
 
         raise PersistenceError(
@@ -646,7 +689,7 @@ async def delete_workflow_execution(
 
     logger.info(
         "workflow_execution_deleted",
-        workflow_id=workflow_id,
+        extra={"workflow_id": workflow_id},
     )
 
 
@@ -663,3 +706,19 @@ async def delete_workflow_execution_by_id(
     workflow = await get_workflow_execution_or_404(db, workflow_id)
 
     await delete_workflow_execution(db, workflow)
+
+from types import SimpleNamespace
+
+workflow_crud = SimpleNamespace(
+    create_workflow_execution=create_workflow_execution,
+    get_workflow_execution=get_workflow_execution,
+    get_workflow_execution_or_404=get_workflow_execution_or_404,
+    list_workflow_executions=list_workflow_executions,
+    list_workflow_executions_page=list_workflow_executions_page,
+    count_workflow_executions=count_workflow_executions,
+    update_workflow_execution=update_workflow_execution,
+    update_workflow_status=update_workflow_status,
+    append_workflow_log=append_workflow_log,
+    delete_workflow_execution=delete_workflow_execution,
+    delete_workflow_execution_by_id=delete_workflow_execution_by_id,
+)

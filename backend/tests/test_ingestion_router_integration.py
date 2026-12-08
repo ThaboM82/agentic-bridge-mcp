@@ -1,4 +1,6 @@
-﻿from datetime import datetime, timezone
+﻿import logging
+from datetime import datetime, timezone
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
@@ -13,6 +15,8 @@ from app.schemas.ingestion import (
     IngestionJobStatus,
 )
 from app.services.document_service import batch_ingestion_service, document_service
+
+logging.getLogger("sqlalchemy.engine").setLevel(logging.WARNING)
 
 
 # ---------------------------------------------------------------------------
@@ -57,7 +61,12 @@ def client(mock_current_user):
     Overrides authentication and provides a no-op database dependency.
     Service methods are mocked in individual tests, so no real database
     or external provider is contacted.
+
+    The client is created without a context manager on purpose: that skips
+    the application lifespan (database initialization), which these tests do
+    not need and which made every test take roughly half a minute.
     """
+
     async def override_current_user():
         return mock_current_user
 
@@ -67,8 +76,9 @@ def client(mock_current_user):
     app.dependency_overrides[get_current_user] = override_current_user
     app.dependency_overrides[get_db] = override_get_db
 
-    with TestClient(app) as test_client:
-        yield test_client
+    test_client = TestClient(app)
+
+    yield test_client
 
     app.dependency_overrides.clear()
 
@@ -108,13 +118,13 @@ def valid_batch_payload():
 
 
 def test_ingest_document_returns_created_document(client, monkeypatch):
-    created_document = {
-        "id": 42,
-        "title": "Password Reset Specification",
-        "content": "Users must be able to securely reset their password.",
-        "created_at": datetime.now(timezone.utc),
-        "updated_at": None,
-    }
+    created_document = SimpleNamespace(
+        id=42,
+        title="Password Reset Specification",
+        content="Users must be able to securely reset their password.",
+        created_at=datetime.now(timezone.utc),
+        updated_at=None,
+    )
 
     mock_create = AsyncMock(return_value=created_document)
     monkeypatch.setattr(
@@ -136,6 +146,9 @@ def test_ingest_document_returns_created_document(client, monkeypatch):
 
     assert body["id"] == 42
     assert body["title"] == "Password Reset Specification"
+    assert body["content"] == (
+        "Users must be able to securely reset their password."
+    )
     mock_create.assert_awaited_once()
 
 
@@ -150,7 +163,7 @@ def test_ingest_document_returns_422_for_empty_content(client):
 
     assert response.status_code == 422
     body = response.json()
-    assert "detail" in body
+    assert "details" in body
 
 
 def test_ingest_document_maps_embedding_failure_to_502(
@@ -181,12 +194,20 @@ def test_ingest_document_maps_embedding_failure_to_502(
 
     assert response.status_code == 502
     assert response.json()["detail"] == (
-        "Unable to generate document embedding."
+        "Document ingestion failed while generating or "
+        "storing its embedding."
     )
 
 
 def test_ingest_document_requires_authentication(client, monkeypatch):
+    import app.core.auth as auth_module
+
     app.dependency_overrides.pop(get_current_user, None)
+    monkeypatch.setattr(
+        auth_module,
+        "settings",
+        auth_module.settings.model_copy(update={"AUTH_MODE": "jwt"}),
+    )
 
     response = client.post(
         "/api/v1/documents",
@@ -197,6 +218,7 @@ def test_ingest_document_requires_authentication(client, monkeypatch):
     )
 
     assert response.status_code == 401
+    assert response.headers["WWW-Authenticate"] == "Bearer"
 
 
 # ---------------------------------------------------------------------------
@@ -278,20 +300,20 @@ def test_semantic_search_rejects_invalid_limit(client):
 
 def test_list_documents_returns_paginated_documents(client, monkeypatch):
     documents = [
-        {
-            "id": 1,
-            "title": "Document 1",
-            "content": "First document",
-            "created_at": datetime.now(timezone.utc),
-            "updated_at": None,
-        },
-        {
-            "id": 2,
-            "title": "Document 2",
-            "content": "Second document",
-            "created_at": datetime.now(timezone.utc),
-            "updated_at": None,
-        },
+        SimpleNamespace(
+            id=1,
+            title="Document 1",
+            content="First document",
+            created_at=datetime.now(timezone.utc),
+            updated_at=None,
+        ),
+        SimpleNamespace(
+            id=2,
+            title="Document 2",
+            content="Second document",
+            created_at=datetime.now(timezone.utc),
+            updated_at=None,
+        ),
     ]
 
     class FakeResult:
@@ -505,4 +527,3 @@ def test_get_unknown_ingestion_job_returns_404(client, monkeypatch):
 
     assert response.status_code == 404
     assert "not found" in response.json()["detail"].lower()
-

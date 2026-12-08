@@ -1,4 +1,4 @@
-"""
+﻿"""
 Creative brief database models.
 
 These models store tenant-scoped creative briefs, immutable brief versions,
@@ -24,7 +24,7 @@ from sqlalchemy import (
     UniqueConstraint,
     func,
 )
-from sqlalchemy.dialects.postgresql import JSONB
+from app.models.base import JSONB
 from sqlalchemy.dialects.postgresql import UUID as PGUUID
 from sqlalchemy.orm import (
     Mapped,

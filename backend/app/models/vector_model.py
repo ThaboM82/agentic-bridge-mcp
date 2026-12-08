@@ -1,5 +1,6 @@
-"""
+﻿"""
 Vector embedding, retrieval, feedback, batch, and audit database models.
+
 
 These models store tenant-scoped document chunks and high-dimensional vector
 embeddings for retrieval-augmented generation (RAG), semantic search, hybrid
@@ -7,11 +8,14 @@ retrieval, document intelligence workflows, embedding lifecycle management,
 retrieval observability, and relevance feedback.
 """
 
+
 from __future__ import annotations
+
 
 import uuid
 from datetime import datetime, timezone
 from typing import Any
+
 
 from sqlalchemy import (
     Boolean,
@@ -25,7 +29,7 @@ from sqlalchemy import (
     UniqueConstraint,
     func,
 )
-from sqlalchemy.dialects.postgresql import JSONB
+from app.models.base import JSONB
 from sqlalchemy.dialects.postgresql import UUID as PGUUID
 from sqlalchemy.orm import (
     Mapped,
@@ -34,15 +38,19 @@ from sqlalchemy.orm import (
 )
 from pgvector.sqlalchemy import Vector
 
+
 from app.core.database import Base
+
 
 
 EMBEDDING_DIMENSIONS = 1536
 
 
+
 def _generate_uuid() -> uuid.UUID:
     """Generate a database-side UUID default."""
     return uuid.uuid4()
+
 
 
 def _utc_now() -> datetime:
@@ -52,20 +60,25 @@ def _utc_now() -> datetime:
     )
 
 
+
 class DocumentEmbedding(Base):
     """
     Enterprise ORM model for storing unstructured document chunks and their
     high-dimensional vector embeddings for RAG retrieval.
 
+
     Each embedding belongs to a tenant and optionally to a parent document.
     The vector column uses pgvector and is indexed for cosine-similarity search.
     """
 
+
     __tablename__ = "document_embeddings"
+
 
     # -------------------------------------------------------------------------
     # Identity and ownership
     # -------------------------------------------------------------------------
+
 
     id: Mapped[uuid.UUID] = mapped_column(
         PGUUID(as_uuid=True),
@@ -75,11 +88,13 @@ class DocumentEmbedding(Base):
         index=True,
     )
 
+
     tenant_id: Mapped[uuid.UUID] = mapped_column(
         PGUUID(as_uuid=True),
         nullable=False,
         index=True,
     )
+
 
     document_id: Mapped[uuid.UUID | None] = mapped_column(
         PGUUID(as_uuid=True),
@@ -91,11 +106,13 @@ class DocumentEmbedding(Base):
         index=True,
     )
 
+
     external_document_id: Mapped[str | None] = mapped_column(
         String(255),
         nullable=True,
         index=True,
     )
+
 
     chunk_index: Mapped[int] = mapped_column(
         Integer,
@@ -103,9 +120,11 @@ class DocumentEmbedding(Base):
         nullable=False,
     )
 
+
     # -------------------------------------------------------------------------
     # Content
     # -------------------------------------------------------------------------
+
 
     title: Mapped[str | None] = mapped_column(
         String(300),
@@ -113,26 +132,30 @@ class DocumentEmbedding(Base):
         index=True,
     )
 
+
     content: Mapped[str] = mapped_column(
         Text,
         nullable=False,
     )
 
+
     content_hash: Mapped[str | None] = mapped_column(
         String(256),
         nullable=True,
-        index=True,
     )
+
 
     token_count: Mapped[int | None] = mapped_column(
         Integer,
         nullable=True,
     )
 
+
     character_count: Mapped[int | None] = mapped_column(
         Integer,
         nullable=True,
     )
+
 
     language: Mapped[str | None] = mapped_column(
         String(20),
@@ -140,27 +163,31 @@ class DocumentEmbedding(Base):
         index=True,
     )
 
+
     # -------------------------------------------------------------------------
     # Vector embedding
     # -------------------------------------------------------------------------
+
 
     embedding: Mapped[list[float]] = mapped_column(
         Vector(EMBEDDING_DIMENSIONS),
         nullable=False,
     )
 
+
     embedding_model: Mapped[str] = mapped_column(
         String(150),
         default="text-embedding-3-small",
         nullable=False,
-        index=True,
     )
+
 
     embedding_dimensions: Mapped[int] = mapped_column(
         Integer,
         default=EMBEDDING_DIMENSIONS,
         nullable=False,
     )
+
 
     embedding_status: Mapped[str] = mapped_column(
         String(50),
@@ -169,10 +196,12 @@ class DocumentEmbedding(Base):
         index=True,
     )
 
+
     embedding_error: Mapped[str | None] = mapped_column(
         Text,
         nullable=True,
     )
+
 
     embedding_version: Mapped[str | None] = mapped_column(
         String(100),
@@ -180,9 +209,11 @@ class DocumentEmbedding(Base):
         index=True,
     )
 
+
     # -------------------------------------------------------------------------
     # Source metadata
     # -------------------------------------------------------------------------
+
 
     source: Mapped[str | None] = mapped_column(
         String(300),
@@ -190,11 +221,13 @@ class DocumentEmbedding(Base):
         index=True,
     )
 
+
     document_type: Mapped[str | None] = mapped_column(
         String(100),
         nullable=True,
         index=True,
     )
+
 
     resource_type: Mapped[str | None] = mapped_column(
         String(100),
@@ -202,11 +235,13 @@ class DocumentEmbedding(Base):
         index=True,
     )
 
+
     resource_id: Mapped[uuid.UUID | None] = mapped_column(
         PGUUID(as_uuid=True),
         nullable=True,
         index=True,
     )
+
 
     metadata_json: Mapped[dict[str, Any]] = mapped_column(
         "metadata",
@@ -215,9 +250,11 @@ class DocumentEmbedding(Base):
         nullable=False,
     )
 
+
     # -------------------------------------------------------------------------
     # Lifecycle
     # -------------------------------------------------------------------------
+
 
     is_active: Mapped[bool] = mapped_column(
         Boolean,
@@ -226,6 +263,7 @@ class DocumentEmbedding(Base):
         index=True,
     )
 
+
     is_archived: Mapped[bool] = mapped_column(
         Boolean,
         default=False,
@@ -233,16 +271,19 @@ class DocumentEmbedding(Base):
         index=True,
     )
 
+
     archived_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True),
         nullable=True,
     )
+
 
     created_by: Mapped[uuid.UUID | None] = mapped_column(
         PGUUID(as_uuid=True),
         nullable=True,
         index=True,
     )
+
 
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
@@ -251,21 +292,25 @@ class DocumentEmbedding(Base):
         nullable=False,
     )
 
+
     updated_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True),
         onupdate=func.now(),
         nullable=True,
     )
 
+
     # -------------------------------------------------------------------------
     # Relationships
     # -------------------------------------------------------------------------
+
 
     document = relationship(
         "Document",
         foreign_keys=[document_id],
         lazy="selectin",
     )
+
 
     feedback = relationship(
         "EmbeddingFeedback",
@@ -274,6 +319,7 @@ class DocumentEmbedding(Base):
         lazy="selectin",
     )
 
+
     audit_events = relationship(
         "EmbeddingAuditEvent",
         back_populates="embedding",
@@ -281,9 +327,11 @@ class DocumentEmbedding(Base):
         lazy="selectin",
     )
 
+
     # -------------------------------------------------------------------------
     # Indexes
     # -------------------------------------------------------------------------
+
 
     __table_args__ = (
         UniqueConstraint(
@@ -334,9 +382,11 @@ class DocumentEmbedding(Base):
         ),
     )
 
+
     # -------------------------------------------------------------------------
     # Domain helpers
     # -------------------------------------------------------------------------
+
 
     @property
     def is_searchable(self) -> bool:
@@ -348,17 +398,20 @@ class DocumentEmbedding(Base):
             and self.embedding is not None
         )
 
+
     def archive(self) -> None:
         """Archive the embedding and remove it from active retrieval."""
         self.is_active = False
         self.is_archived = True
         self.archived_at = _utc_now()
 
+
     def reactivate(self) -> None:
         """Reactivate the embedding for retrieval."""
         self.is_active = True
         self.is_archived = False
         self.archived_at = None
+
 
     def to_retrieval_metadata(self) -> dict[str, Any]:
         """Return a compact metadata dictionary for retrieval responses."""
@@ -378,6 +431,7 @@ class DocumentEmbedding(Base):
             "metadata": self.metadata_json,
         }
 
+
     def __repr__(self) -> str:
         """Return a concise representation of the embedding."""
         return (
@@ -389,15 +443,19 @@ class DocumentEmbedding(Base):
         )
 
 
+
 class EmbeddingQueryLog(Base):
     """
     ORM model representing a semantic-search query log.
+
 
     This model supports retrieval observability, query auditing, latency
     analysis, and relevance tuning without storing raw embedding vectors.
     """
 
+
     __tablename__ = "embedding_query_logs"
+
 
     id: Mapped[uuid.UUID] = mapped_column(
         PGUUID(as_uuid=True),
@@ -406,11 +464,13 @@ class EmbeddingQueryLog(Base):
         nullable=False,
     )
 
+
     tenant_id: Mapped[uuid.UUID] = mapped_column(
         PGUUID(as_uuid=True),
         nullable=False,
         index=True,
     )
+
 
     user_id: Mapped[uuid.UUID | None] = mapped_column(
         PGUUID(as_uuid=True),
@@ -418,16 +478,19 @@ class EmbeddingQueryLog(Base):
         index=True,
     )
 
+
     execution_id: Mapped[uuid.UUID | None] = mapped_column(
         PGUUID(as_uuid=True),
         nullable=True,
         index=True,
     )
 
+
     query: Mapped[str] = mapped_column(
         Text,
         nullable=False,
     )
+
 
     embedding_model: Mapped[str] = mapped_column(
         String(150),
@@ -435,12 +498,13 @@ class EmbeddingQueryLog(Base):
         index=True,
     )
 
+
     retrieval_mode: Mapped[str] = mapped_column(
         String(50),
         default="semantic",
         nullable=False,
-        index=True,
     )
+
 
     top_k: Mapped[int] = mapped_column(
         Integer,
@@ -448,10 +512,12 @@ class EmbeddingQueryLog(Base):
         nullable=False,
     )
 
+
     score_threshold: Mapped[float | None] = mapped_column(
         Numeric(8, 6),
         nullable=True,
     )
+
 
     result_count: Mapped[int] = mapped_column(
         Integer,
@@ -459,10 +525,12 @@ class EmbeddingQueryLog(Base):
         nullable=False,
     )
 
+
     elapsed_ms: Mapped[int | None] = mapped_column(
         Integer,
         nullable=True,
     )
+
 
     result_embedding_ids: Mapped[list[uuid.UUID]] = mapped_column(
         JSONB,
@@ -470,15 +538,18 @@ class EmbeddingQueryLog(Base):
         nullable=False,
     )
 
+
     top_score: Mapped[float | None] = mapped_column(
         Numeric(10, 6),
         nullable=True,
     )
 
+
     average_score: Mapped[float | None] = mapped_column(
         Numeric(10, 6),
         nullable=True,
     )
+
 
     status: Mapped[str] = mapped_column(
         String(50),
@@ -487,10 +558,12 @@ class EmbeddingQueryLog(Base):
         index=True,
     )
 
+
     error_message: Mapped[str | None] = mapped_column(
         Text,
         nullable=True,
     )
+
 
     query_metadata: Mapped[dict[str, Any]] = mapped_column(
         "metadata",
@@ -499,12 +572,14 @@ class EmbeddingQueryLog(Base):
         nullable=False,
     )
 
+
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         server_default=func.now(),
         nullable=False,
         index=True,
     )
+
 
     __table_args__ = (
         Index(
@@ -528,10 +603,12 @@ class EmbeddingQueryLog(Base):
         ),
     )
 
+
     @property
     def is_successful(self) -> bool:
         """Return whether the retrieval query completed successfully."""
         return self.status == "completed"
+
 
     def __repr__(self) -> str:
         """Return a concise representation of the query log."""
@@ -543,15 +620,19 @@ class EmbeddingQueryLog(Base):
         )
 
 
+
 class EmbeddingFeedback(Base):
     """
     User relevance feedback for an embedding retrieval result.
+
 
     Feedback is used to evaluate retrieval quality, improve ranking strategies,
     and measure embedding-model effectiveness.
     """
 
+
     __tablename__ = "embedding_feedback"
+
 
     id: Mapped[uuid.UUID] = mapped_column(
         PGUUID(as_uuid=True),
@@ -560,17 +641,20 @@ class EmbeddingFeedback(Base):
         nullable=False,
     )
 
+
     tenant_id: Mapped[uuid.UUID] = mapped_column(
         PGUUID(as_uuid=True),
         nullable=False,
         index=True,
     )
 
+
     user_id: Mapped[uuid.UUID | None] = mapped_column(
         PGUUID(as_uuid=True),
         nullable=True,
         index=True,
     )
+
 
     embedding_id: Mapped[uuid.UUID] = mapped_column(
         PGUUID(as_uuid=True),
@@ -582,6 +666,7 @@ class EmbeddingFeedback(Base):
         index=True,
     )
 
+
     query_log_id: Mapped[uuid.UUID | None] = mapped_column(
         PGUUID(as_uuid=True),
         ForeignKey(
@@ -592,10 +677,12 @@ class EmbeddingFeedback(Base):
         index=True,
     )
 
+
     rating: Mapped[int] = mapped_column(
         Integer,
         nullable=False,
     )
+
 
     relevance_label: Mapped[str | None] = mapped_column(
         String(50),
@@ -603,10 +690,12 @@ class EmbeddingFeedback(Base):
         index=True,
     )
 
+
     comment: Mapped[str | None] = mapped_column(
         Text,
         nullable=True,
     )
+
 
     feedback_metadata: Mapped[dict[str, Any]] = mapped_column(
         "metadata",
@@ -615,6 +704,7 @@ class EmbeddingFeedback(Base):
         nullable=False,
     )
 
+
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         server_default=func.now(),
@@ -622,10 +712,12 @@ class EmbeddingFeedback(Base):
         index=True,
     )
 
+
     embedding = relationship(
         "DocumentEmbedding",
         back_populates="feedback",
     )
+
 
     __table_args__ = (
         Index(
@@ -643,15 +735,18 @@ class EmbeddingFeedback(Base):
         ),
     )
 
+
     @property
     def is_positive(self) -> bool:
         """Return whether the feedback rating is positive."""
         return self.rating >= 4
 
+
     @property
     def is_negative(self) -> bool:
         """Return whether the feedback rating is negative."""
         return self.rating <= 2
+
 
     def __repr__(self) -> str:
         """Return a concise representation of embedding feedback."""
@@ -662,15 +757,19 @@ class EmbeddingFeedback(Base):
         )
 
 
+
 class EmbeddingBatchJob(Base):
     """
     ORM model representing an embedding generation or reindexing batch job.
+
 
     Batch jobs track bulk embedding generation for documents, chunks, or
     external resources, including progress and failure diagnostics.
     """
 
+
     __tablename__ = "embedding_batch_jobs"
+
 
     id: Mapped[uuid.UUID] = mapped_column(
         PGUUID(as_uuid=True),
@@ -679,17 +778,20 @@ class EmbeddingBatchJob(Base):
         nullable=False,
     )
 
+
     tenant_id: Mapped[uuid.UUID] = mapped_column(
         PGUUID(as_uuid=True),
         nullable=False,
         index=True,
     )
 
+
     created_by: Mapped[uuid.UUID | None] = mapped_column(
         PGUUID(as_uuid=True),
         nullable=True,
         index=True,
     )
+
 
     job_type: Mapped[str] = mapped_column(
         String(50),
@@ -698,6 +800,7 @@ class EmbeddingBatchJob(Base):
         index=True,
     )
 
+
     status: Mapped[str] = mapped_column(
         String(50),
         default="queued",
@@ -705,11 +808,13 @@ class EmbeddingBatchJob(Base):
         index=True,
     )
 
+
     embedding_model: Mapped[str] = mapped_column(
         String(150),
         nullable=False,
         index=True,
     )
+
 
     total_items: Mapped[int] = mapped_column(
         Integer,
@@ -717,11 +822,13 @@ class EmbeddingBatchJob(Base):
         nullable=False,
     )
 
+
     processed_items: Mapped[int] = mapped_column(
         Integer,
         default=0,
         nullable=False,
     )
+
 
     failed_items: Mapped[int] = mapped_column(
         Integer,
@@ -729,31 +836,37 @@ class EmbeddingBatchJob(Base):
         nullable=False,
     )
 
+
     batch_size: Mapped[int] = mapped_column(
         Integer,
         default=100,
         nullable=False,
     )
 
+
     cursor: Mapped[str | None] = mapped_column(
         String(1_000),
         nullable=True,
     )
+
 
     error_message: Mapped[str | None] = mapped_column(
         Text,
         nullable=True,
     )
 
+
     started_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True),
         nullable=True,
     )
 
+
     completed_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True),
         nullable=True,
     )
+
 
     job_metadata: Mapped[dict[str, Any]] = mapped_column(
         "metadata",
@@ -762,6 +875,7 @@ class EmbeddingBatchJob(Base):
         nullable=False,
     )
 
+
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         server_default=func.now(),
@@ -769,11 +883,13 @@ class EmbeddingBatchJob(Base):
         index=True,
     )
 
+
     updated_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True),
         onupdate=func.now(),
         nullable=True,
     )
+
 
     __table_args__ = (
         Index(
@@ -788,6 +904,7 @@ class EmbeddingBatchJob(Base):
         ),
     )
 
+
     @property
     def is_terminal(self) -> bool:
         """Return whether the batch job has reached a terminal state."""
@@ -797,17 +914,20 @@ class EmbeddingBatchJob(Base):
             "cancelled",
         }
 
+
     @property
     def progress_percentage(self) -> float:
         """Return batch progress as a percentage."""
         if self.total_items <= 0:
             return 0.0
 
+
         return (
             self.processed_items
             / self.total_items
             * 100
         )
+
 
     def __repr__(self) -> str:
         """Return a concise representation of the embedding batch job."""
@@ -819,12 +939,15 @@ class EmbeddingBatchJob(Base):
         )
 
 
+
 class EmbeddingAuditEvent(Base):
     """
     Immutable audit event for embedding lifecycle and retrieval activity.
     """
 
+
     __tablename__ = "embedding_audit_events"
+
 
     id: Mapped[uuid.UUID] = mapped_column(
         PGUUID(as_uuid=True),
@@ -833,11 +956,13 @@ class EmbeddingAuditEvent(Base):
         nullable=False,
     )
 
+
     tenant_id: Mapped[uuid.UUID] = mapped_column(
         PGUUID(as_uuid=True),
         nullable=False,
         index=True,
     )
+
 
     embedding_id: Mapped[uuid.UUID | None] = mapped_column(
         PGUUID(as_uuid=True),
@@ -849,11 +974,13 @@ class EmbeddingAuditEvent(Base):
         index=True,
     )
 
+
     query_log_id: Mapped[uuid.UUID | None] = mapped_column(
         PGUUID(as_uuid=True),
         nullable=True,
         index=True,
     )
+
 
     batch_job_id: Mapped[uuid.UUID | None] = mapped_column(
         PGUUID(as_uuid=True),
@@ -861,11 +988,13 @@ class EmbeddingAuditEvent(Base):
         index=True,
     )
 
+
     actor_id: Mapped[uuid.UUID | None] = mapped_column(
         PGUUID(as_uuid=True),
         nullable=True,
         index=True,
     )
+
 
     event_type: Mapped[str] = mapped_column(
         String(100),
@@ -873,21 +1002,25 @@ class EmbeddingAuditEvent(Base):
         index=True,
     )
 
+
     action: Mapped[str | None] = mapped_column(
         String(100),
         nullable=True,
     )
+
 
     outcome: Mapped[str | None] = mapped_column(
         String(100),
         nullable=True,
     )
 
+
     request_id: Mapped[uuid.UUID | None] = mapped_column(
         PGUUID(as_uuid=True),
         nullable=True,
         index=True,
     )
+
 
     event_metadata: Mapped[dict[str, Any]] = mapped_column(
         "metadata",
@@ -896,6 +1029,7 @@ class EmbeddingAuditEvent(Base):
         nullable=False,
     )
 
+
     occurred_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         server_default=func.now(),
@@ -903,10 +1037,12 @@ class EmbeddingAuditEvent(Base):
         index=True,
     )
 
+
     embedding = relationship(
         "DocumentEmbedding",
         back_populates="audit_events",
     )
+
 
     __table_args__ = (
         Index(
@@ -931,6 +1067,7 @@ class EmbeddingAuditEvent(Base):
         ),
     )
 
+
     def __repr__(self) -> str:
         """Return a concise representation of the embedding audit event."""
         return (
@@ -940,6 +1077,12 @@ class EmbeddingAuditEvent(Base):
         )
 
 
+
+# Compatibility alias for repositories and legacy callers that refer to the
+# document embedding model as `VectorEmbeddingModel`.
+VectorEmbeddingModel = DocumentEmbedding
+
+
 __all__ = [
     "EMBEDDING_DIMENSIONS",
     "DocumentEmbedding",
@@ -947,4 +1090,5 @@ __all__ = [
     "EmbeddingBatchJob",
     "EmbeddingFeedback",
     "EmbeddingQueryLog",
+    "VectorEmbeddingModel",
 ]

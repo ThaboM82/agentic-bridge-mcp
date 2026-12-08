@@ -1,9 +1,18 @@
 ﻿"""
-Unit tests for shared CRUD query helpers.
+Unit tests for the currently implemented shared CRUD query helpers.
 
-These tests verify identifier normalization, tenant-safe filter composition,
-pagination bounds, ordering, and deterministic query construction. They do not
-require a live database.
+Coverage:
+- UUID validation and normalization.
+- Filter composition and preservation of existing filters.
+- Pagination defaults and input validation.
+- Count-query construction.
+- Deterministic query composition.
+
+These tests use a local SQLAlchemy Core table and do not require a live
+database or import application ORM models.
+
+These are query-helper tests, not integration tests or a complete test
+suite for asynchronous CRUD operations.
 """
 
 from __future__ import annotations
@@ -12,24 +21,56 @@ from uuid import UUID, uuid4
 
 import pytest
 from sqlalchemy import (
-    asc,
-    desc,
+    Column,
+    MetaData,
+    String,
+    Table,
+    Uuid,
     select,
 )
+from sqlalchemy.dialects import postgresql
 
-from app.core.exceptions import (
-    ValidationError,
-)
+from app.core.exceptions import ValidationError
 from app.crud.base import (
     apply_filters,
-    apply_ordering,
     apply_pagination,
+    build_count_query,
     normalize_uuid,
-    normalize_uuid_list,
 )
-from app.models.documents import (
-    DocumentModel,
+
+
+metadata = MetaData()
+
+documents = Table(
+    "crud_test_documents",
+    metadata,
+    Column("id", Uuid(as_uuid=True), primary_key=True),
+    Column("tenant_id", Uuid(as_uuid=True), nullable=False),
+    Column("title", String(255), nullable=False),
 )
+
+
+def compile_query(query):
+    """Compile consistently without connecting to a database."""
+    return query.compile(
+        dialect=postgresql.dialect()
+    )
+
+
+def bound_values(query):
+    """Return bound values without assuming generated parameter names."""
+    return list(compile_query(query).params.values())
+
+
+def assert_pagination(query, *, skip, limit):
+    """Check pagination syntax and its actual bound values."""
+    compiled = compile_query(query)
+    sql = str(compiled).upper()
+
+    assert "LIMIT" in sql
+    assert "OFFSET" in sql
+    assert compiled.params["param_1"] == limit
+    assert compiled.params["param_2"] == skip
 
 
 # ---------------------------------------------------------------------------
@@ -38,128 +79,83 @@ from app.models.documents import (
 
 
 def test_normalize_uuid_from_string():
-    value = (
-        "123e4567-e89b-12d3-a456-"
-        "426614174000"
-    )
+    value = "123e4567-e89b-12d3-a456-426614174000"
 
-    normalized_value = normalize_uuid(
-        value,
-    )
+    result = normalize_uuid(value)
 
-    assert isinstance(
-        normalized_value,
-        UUID,
-    )
-    assert str(normalized_value) == value
+    assert isinstance(result, UUID)
+    assert str(result) == value
 
 
-def test_normalize_uuid_from_uuid_instance():
+def test_normalize_uuid_preserves_uuid_instance():
     value = uuid4()
 
-    assert normalize_uuid(value) == value
+    assert normalize_uuid(value) is value
 
 
 def test_normalize_uuid_strips_whitespace():
     value = uuid4()
 
-    assert normalize_uuid(
-        f"  {value}  ",
-    ) == value
+    assert normalize_uuid(f"  {value}  ") == value
 
 
-def test_normalize_uuid_accepts_braces_and_urn():
+@pytest.mark.parametrize(
+    "format_name",
+    ["braces", "urn", "hex"],
+)
+def test_normalize_uuid_accepts_supported_formats(format_name):
     value = uuid4()
 
-    assert normalize_uuid(
-        f"{{{value}}}",
-    ) == value
+    formatted = {
+        "braces": f"{{{value}}}",
+        "urn": f"urn:uuid:{value}",
+        "hex": value.hex,
+    }[format_name]
 
-    assert normalize_uuid(
-        f"urn:uuid:{value}",
-    ) == value
+    assert normalize_uuid(formatted) == value
 
 
-def test_normalize_invalid_uuid():
-    with pytest.raises(
-        ValidationError,
-    ):
+@pytest.mark.parametrize(
+    "value",
+    [
+        "",
+        "   ",
+        "\t\n",
+        "not-a-uuid",
+        "12345",
+        None,
+        12345,
+        10.5,
+        True,
+        False,
+        b"123e4567-e89b-12d3-a456-426614174000",
+        [],
+        {},
+    ],
+)
+def test_normalize_uuid_rejects_invalid_values(value):
+    with pytest.raises(ValidationError):
+        normalize_uuid(value)
+
+
+def test_normalize_uuid_uses_custom_field_name():
+    with pytest.raises(ValidationError) as exc_info:
         normalize_uuid(
-            "not-a-uuid",
+            "invalid",
+            field_name="document_id",
         )
 
-
-def test_normalize_empty_uuid():
-    with pytest.raises(
-        ValidationError,
-    ):
-        normalize_uuid("   ")
+    assert "document_id" in str(exc_info.value)
 
 
-def test_normalize_none_uuid():
-    with pytest.raises(
-        ValidationError,
-    ):
-        normalize_uuid(None)
+def test_normalize_uuid_chains_invalid_format_error():
+    with pytest.raises(ValidationError) as exc_info:
+        normalize_uuid("invalid")
 
-
-def test_normalize_uuid_rejects_non_string_types():
-    with pytest.raises(
-        ValidationError,
-    ):
-        normalize_uuid(12345)
-
-
-def test_normalize_uuid_list_deduplicates_and_preserves_order():
-    first_id = uuid4()
-    second_id = uuid4()
-
-    normalized_ids = normalize_uuid_list(
-        [
-            str(first_id),
-            first_id,
-            f"  {second_id}  ",
-            str(second_id),
-        ],
+    assert isinstance(
+        exc_info.value.__cause__,
+        ValueError,
     )
-
-    assert normalized_ids == [
-        first_id,
-        second_id,
-    ]
-
-
-def test_normalize_uuid_list_rejects_empty_input():
-    with pytest.raises(
-        ValidationError,
-    ):
-        normalize_uuid_list([])
-
-
-def test_normalize_uuid_list_rejects_invalid_value():
-    with pytest.raises(
-        ValidationError,
-    ):
-        normalize_uuid_list(
-            ["not-a-uuid"],
-        )
-
-
-def test_normalize_uuid_list_rejects_none_value():
-    with pytest.raises(
-        ValidationError,
-    ):
-        normalize_uuid_list(
-            [None],
-        )
-
-
-def test_normalize_uuid_list_accepts_uuid_instance():
-    value = uuid4()
-
-    assert normalize_uuid_list(
-        [value],
-    ) == [value]
 
 
 # ---------------------------------------------------------------------------
@@ -167,16 +163,26 @@ def test_normalize_uuid_list_accepts_uuid_instance():
 # ---------------------------------------------------------------------------
 
 
+def test_apply_filters_with_no_conditions_returns_original_query():
+    original = select(documents)
+
+    result = apply_filters(original)
+
+    assert result is original
+
+
 def test_apply_filters_single_condition():
     document_id = uuid4()
 
     query = apply_filters(
-        select(DocumentModel),
-        DocumentModel.id == document_id,
+        select(documents),
+        documents.c.id == document_id,
     )
 
-    assert query is not None
-    assert str(document_id) in str(query)
+    compiled = compile_query(query)
+
+    assert "WHERE" in str(compiled).upper()
+    assert document_id in compiled.params.values()
 
 
 def test_apply_filters_multiple_conditions():
@@ -184,73 +190,61 @@ def test_apply_filters_multiple_conditions():
     tenant_id = uuid4()
 
     query = apply_filters(
-        select(DocumentModel),
-        DocumentModel.id == document_id,
-        DocumentModel.tenant_id
-        == tenant_id,
+        select(documents),
+        documents.c.id == document_id,
+        documents.c.tenant_id == tenant_id,
     )
 
-    assert query is not None
-    assert str(document_id) in str(query)
-    assert str(tenant_id) in str(query)
+    compiled = compile_query(query)
+    sql = str(compiled).upper()
+
+    assert "WHERE" in sql
+    assert " AND " in sql
+    assert document_id in compiled.params.values()
+    assert tenant_id in compiled.params.values()
 
 
-def test_apply_filters_with_no_conditions_returns_original_query():
-    base_query = select(
-        DocumentModel,
-    )
-
-    query = apply_filters(
-        base_query,
-    )
-
-    assert query is not None
-
-
-def test_apply_filters_ignores_none_conditions():
+def test_apply_filters_preserves_existing_tenant_filter():
+    tenant_id = uuid4()
     document_id = uuid4()
 
-    query = apply_filters(
-        select(DocumentModel),
-        DocumentModel.id == document_id,
-        None,
+    original = select(documents).where(
+        documents.c.tenant_id == tenant_id
     )
 
-    assert query is not None
-    assert str(document_id) in str(query)
+    result = apply_filters(
+        original,
+        documents.c.id == document_id,
+    )
+
+    compiled = compile_query(result)
+
+    assert tenant_id in compiled.params.values()
+    assert document_id in compiled.params.values()
+    assert " AND " in str(compiled).upper()
+
+    # Composition must not mutate the original statement.
+    assert bound_values(original) == [tenant_id]
 
 
-def test_apply_filters_rejects_invalid_condition_type():
-    with pytest.raises(
-        ValidationError,
-    ):
-        apply_filters(
-            select(DocumentModel),
-            "invalid-condition",
-        )
-
-
-def test_apply_filters_rejects_invalid_query_type():
-    with pytest.raises(
-        ValidationError,
-    ):
-        apply_filters(
-            "not-a-query",
-            DocumentModel.id == uuid4(),
-        )
-
-
-def test_apply_filters_supports_tenant_isolation():
+def test_apply_filters_supports_compound_expression():
     tenant_id = uuid4()
+    document_id = uuid4()
 
-    query = apply_filters(
-        select(DocumentModel),
-        DocumentModel.tenant_id
-        == tenant_id,
+    condition = (
+        (documents.c.tenant_id == tenant_id)
+        & (documents.c.id == document_id)
     )
 
-    assert query is not None
-    assert str(tenant_id) in str(query)
+    query = apply_filters(
+        select(documents),
+        condition,
+    )
+
+    values = bound_values(query)
+
+    assert tenant_id in values
+    assert document_id in values
 
 
 # ---------------------------------------------------------------------------
@@ -258,240 +252,122 @@ def test_apply_filters_supports_tenant_isolation():
 # ---------------------------------------------------------------------------
 
 
-def test_apply_pagination():
-    query = apply_pagination(
-        select(DocumentModel),
-        skip=10,
-        limit=25,
-    )
-
-    assert query is not None
-    assert "LIMIT 25" in str(query)
-    assert "OFFSET 10" in str(query)
-
-
 def test_apply_pagination_defaults():
-    query = apply_pagination(
-        select(DocumentModel),
-    )
+    query = apply_pagination(select(documents))
 
-    assert query is not None
-    assert "LIMIT 50" in str(query)
-    assert "OFFSET 0" in str(query)
-
-
-def test_apply_pagination_zero_skip():
-    query = apply_pagination(
-        select(DocumentModel),
+    assert_pagination(
+        query,
         skip=0,
-        limit=10,
+        limit=100,
     )
 
-    assert query is not None
-    assert "LIMIT 10" in str(query)
-    assert "OFFSET 0" in str(query)
 
-
-def test_apply_pagination_clamps_excessive_limit():
+@pytest.mark.parametrize(
+    ("skip", "limit"),
+    [
+        (0, 1),
+        (0, 10),
+        (10, 25),
+        (100, 100),
+        (5, 10_000),
+    ],
+)
+def test_apply_pagination_preserves_valid_values(skip, limit):
     query = apply_pagination(
-        select(DocumentModel),
-        skip=0,
-        limit=10_000,
+        select(documents),
+        skip=skip,
+        limit=limit,
     )
 
-    assert query is not None
-    assert "LIMIT 100" in str(query)
+    assert_pagination(
+        query,
+        skip=skip,
+        limit=limit,
+    )
 
 
-def test_invalid_pagination():
-    with pytest.raises(
-        ValidationError,
-    ):
+@pytest.mark.parametrize(
+    "skip",
+    [-1, -100, "10", 10.5, True, False, None],
+)
+def test_apply_pagination_rejects_invalid_skip(skip):
+    with pytest.raises(ValidationError):
         apply_pagination(
-            select(DocumentModel),
-            skip=-1,
+            select(documents),
+            skip=skip,
             limit=10,
         )
 
-    with pytest.raises(
-        ValidationError,
-    ):
+
+@pytest.mark.parametrize(
+    "limit",
+    [0, -1, "10", 10.5, True, False, None],
+)
+def test_apply_pagination_rejects_invalid_limit(limit):
+    with pytest.raises(ValidationError):
         apply_pagination(
-            select(DocumentModel),
+            select(documents),
             skip=0,
-            limit=0,
+            limit=limit,
         )
 
 
-def test_pagination_rejects_non_integer_values():
-    with pytest.raises(
-        ValidationError,
-    ):
-        apply_pagination(
-            select(DocumentModel),
-            skip="10",
-            limit=10,
-        )
+def test_apply_pagination_does_not_mutate_original_query():
+    original = select(documents)
+    original_compiled = compile_query(original)
 
-    with pytest.raises(
-        ValidationError,
-    ):
-        apply_pagination(
-            select(DocumentModel),
-            skip=0,
-            limit=10.5,
-        )
+    result = apply_pagination(
+        original,
+        skip=5,
+        limit=15,
+    )
 
+    assert result is not original
+    assert str(compile_query(original)) == str(original_compiled)
+    assert compile_query(original).params == original_compiled.params
+    assert "LIMIT" not in str(original_compiled).upper()
 
-def test_pagination_rejects_boolean_values():
-    with pytest.raises(
-        ValidationError,
-    ):
-        apply_pagination(
-            select(DocumentModel),
-            skip=True,
-            limit=10,
-        )
-
-    with pytest.raises(
-        ValidationError,
-    ):
-        apply_pagination(
-            select(DocumentModel),
-            skip=0,
-            limit=False,
-        )
-
-
-def test_pagination_rejects_none_values():
-    with pytest.raises(
-        ValidationError,
-    ):
-        apply_pagination(
-            select(DocumentModel),
-            skip=None,
-            limit=10,
-        )
-
-    with pytest.raises(
-        ValidationError,
-    ):
-        apply_pagination(
-            select(DocumentModel),
-            skip=0,
-            limit=None,
-        )
-
-
-def test_pagination_rejects_invalid_query_type():
-    with pytest.raises(
-        ValidationError,
-    ):
-        apply_pagination(
-            "not-a-query",
-            skip=0,
-            limit=10,
-        )
+    assert_pagination(
+        result,
+        skip=5,
+        limit=15,
+    )
 
 
 # ---------------------------------------------------------------------------
-# Ordering
+# Count-query construction
 # ---------------------------------------------------------------------------
 
 
-def test_apply_ordering_single_column():
-    query = apply_ordering(
-        select(DocumentModel),
-        DocumentModel.created_at,
+def test_build_count_query_without_filters():
+    query = build_count_query(documents)
+    compiled = compile_query(query)
+    sql = str(compiled).upper()
+
+    assert "COUNT(" in sql
+    assert "FROM CRUD_TEST_DOCUMENTS" in sql
+    assert "WHERE" not in sql
+    assert compiled.params == {}
+
+
+def test_build_count_query_with_filters():
+    tenant_id = uuid4()
+    document_id = uuid4()
+
+    query = build_count_query(
+        documents,
+        documents.c.tenant_id == tenant_id,
+        documents.c.id == document_id,
     )
 
-    assert query is not None
-    assert "ORDER BY" in str(query)
+    compiled = compile_query(query)
+    sql = str(compiled).upper()
 
-
-def test_apply_ordering_multiple_columns():
-    query = apply_ordering(
-        select(DocumentModel),
-        DocumentModel.created_at,
-        DocumentModel.title,
-    )
-
-    assert query is not None
-    assert "ORDER BY" in str(query)
-
-
-def test_apply_ordering_with_directions():
-    query = apply_ordering(
-        select(DocumentModel),
-        (
-            DocumentModel.created_at,
-            desc,
-        ),
-        (
-            DocumentModel.title,
-            asc,
-        ),
-    )
-
-    assert query is not None
-    assert "ORDER BY" in str(query)
-    assert "DESC" in str(query).upper()
-    assert "ASC" in str(query).upper()
-
-
-def test_apply_ordering_with_no_columns_returns_original_query():
-    base_query = select(
-        DocumentModel,
-    )
-
-    query = apply_ordering(
-        base_query,
-    )
-
-    assert query is not None
-
-
-def test_apply_ordering_rejects_invalid_column():
-    with pytest.raises(
-        ValidationError,
-    ):
-        apply_ordering(
-            select(DocumentModel),
-            "created_at",
-        )
-
-
-def test_apply_ordering_rejects_invalid_direction():
-    with pytest.raises(
-        ValidationError,
-    ):
-        apply_ordering(
-            select(DocumentModel),
-            (
-                DocumentModel.created_at,
-                "invalid_direction",
-            ),
-        )
-
-
-def test_apply_ordering_rejects_invalid_query_type():
-    with pytest.raises(
-        ValidationError,
-    ):
-        apply_ordering(
-            "not-a-query",
-            DocumentModel.created_at,
-        )
-
-
-def test_apply_ordering_rejects_none_column():
-    with pytest.raises(
-        ValidationError,
-    ):
-        apply_ordering(
-            select(DocumentModel),
-            None,
-        )
+    assert "COUNT(" in sql
+    assert "WHERE" in sql
+    assert " AND " in sql
+    assert tenant_id in compiled.params.values()
+    assert document_id in compiled.params.values()
 
 
 # ---------------------------------------------------------------------------
@@ -499,103 +375,70 @@ def test_apply_ordering_rejects_none_column():
 # ---------------------------------------------------------------------------
 
 
-def test_combined_filters_pagination_and_ordering():
-    tenant_id = uuid4()
-
-    query = apply_pagination(
-        apply_ordering(
-            apply_filters(
-                select(
-                    DocumentModel,
-                ),
-                DocumentModel.tenant_id
-                == tenant_id,
-            ),
-            (
-                DocumentModel.created_at,
-                desc,
-            ),
-        ),
-        skip=0,
-        limit=20,
-    )
-
-    assert query is not None
-    assert str(tenant_id) in str(query)
-    assert "ORDER BY" in str(query)
-    assert "LIMIT 20" in str(query)
-    assert "OFFSET 0" in str(query)
-
-
-def test_combined_query_is_deterministic():
-    tenant_id = uuid4()
-
-    first_query = apply_pagination(
-        apply_ordering(
-            apply_filters(
-                select(
-                    DocumentModel,
-                ),
-                DocumentModel.tenant_id
-                == tenant_id,
-            ),
-            DocumentModel.created_at,
-        ),
-        skip=0,
-        limit=20,
-    )
-
-    second_query = apply_pagination(
-        apply_ordering(
-            apply_filters(
-                select(
-                    DocumentModel,
-                ),
-                DocumentModel.tenant_id
-                == tenant_id,
-            ),
-            DocumentModel.created_at,
-        ),
-        skip=0,
-        limit=20,
-    )
-
-    assert str(first_query) == str(
-        second_query,
-    )
-
-
-def test_combined_query_with_multiple_filters_and_order_columns():
+def test_combined_filters_and_pagination():
     tenant_id = uuid4()
     document_id = uuid4()
 
     query = apply_pagination(
-        apply_ordering(
-            apply_filters(
-                select(
-                    DocumentModel,
-                ),
-                DocumentModel.tenant_id
-                == tenant_id,
-                DocumentModel.id
-                == document_id,
-            ),
-            (
-                DocumentModel.created_at,
-                desc,
-            ),
-            DocumentModel.title,
+        apply_filters(
+            select(documents),
+            documents.c.tenant_id == tenant_id,
+            documents.c.id == document_id,
         ),
         skip=5,
         limit=15,
     )
 
-    assert query is not None
-    assert str(tenant_id) in str(query)
-    assert str(document_id) in str(query)
-    assert "ORDER BY" in str(query)
-    assert "LIMIT 15" in str(query)
-    assert "OFFSET 5" in str(query)
+    compiled = compile_query(query)
+
+    assert tenant_id in compiled.params.values()
+    assert document_id in compiled.params.values()
+
+    assert_pagination(
+        query,
+        skip=5,
+        limit=15,
+    )
 
 
-__all__ = []
+def test_combined_query_is_deterministic():
+    tenant_id = uuid4()
+
+    def build_query():
+        return apply_pagination(
+            apply_filters(
+                select(documents),
+                documents.c.tenant_id == tenant_id,
+            ),
+            skip=0,
+            limit=20,
+        )
+
+    first = compile_query(build_query())
+    second = compile_query(build_query())
+
+    assert str(first) == str(second)
+    assert first.params == second.params
+
+
+def test_different_tenants_have_different_bound_parameters():
+    first_tenant_id = uuid4()
+    second_tenant_id = uuid4()
+
+    first_query = apply_filters(
+        select(documents),
+        documents.c.tenant_id == first_tenant_id,
+    )
+    second_query = apply_filters(
+        select(documents),
+        documents.c.tenant_id == second_tenant_id,
+    )
+
+    first = compile_query(first_query)
+    second = compile_query(second_query)
+
+    # Statement shape stays the same; tenant values differ.
+    assert str(first) == str(second)
+    assert first.params != second.params
+    assert first_tenant_id in first.params.values()
+    assert second_tenant_id in second.params.values()

@@ -9,6 +9,10 @@ generated-file persistence, and immutable state behavior.
 from __future__ import annotations
 
 import asyncio
+import json
+from copy import deepcopy
+from types import SimpleNamespace
+from unittest.mock import patch
 from uuid import uuid4
 
 import pytest
@@ -34,6 +38,8 @@ def state():
         execution_id="wf_123",
         brief_id="brief_456",
         raw_brief_text="Build a dashboard.",
+        tenant_id=str(uuid4()),
+        user_id=str(uuid4()),
     )
 
 
@@ -63,6 +69,42 @@ def state_with_design_context(
             "Keyboard navigation must be supported."
         ],
     }
+
+
+@pytest.fixture
+def mock_language_model():
+    """Return a deterministic, offline language-model response."""
+
+    model_response = SimpleNamespace(
+        content=json.dumps(
+            {
+                "files": [
+                    {
+                        "filename": "app/main.py",
+                        "content": "print('hello')",
+                    },
+                    {
+                        "filename": "app/models.py",
+                        "content": "value = 42",
+                    },
+                ],
+                "implementation_notes": (
+                    "Created an initial application scaffold."
+                ),
+            }
+        )
+    )
+
+    class FakeLanguageModel:
+        async def ainvoke(self, messages):
+            return model_response
+
+    with patch(
+        "app.graph.nodes.code_generation_node."
+        "LLMProviderFactory.get_llm",
+        return_value=FakeLanguageModel(),
+    ):
+        yield
 
 
 # ---------------------------------------------------------------------------
@@ -135,14 +177,8 @@ def test_generated_file_accepts_safe_paths(
         content="print('hello')",
     )
 
-    assert (
-        generated_file.filename
-        == safe_filename
-    )
-    assert (
-        generated_file.content
-        == "print('hello')"
-    )
+    assert generated_file.filename == safe_filename
+    assert generated_file.content == "print('hello')"
 
 
 @pytest.mark.parametrize(
@@ -173,10 +209,7 @@ def test_generated_file_preserves_content():
         content=content,
     )
 
-    assert (
-        generated_file.content
-        == content
-    )
+    assert generated_file.content == content
 
 
 def test_generated_file_strips_whitespace():
@@ -185,10 +218,7 @@ def test_generated_file_strips_whitespace():
         content="  print('hello')  ",
     )
 
-    assert (
-        generated_file.content
-        == "print('hello')"
-    )
+    assert generated_file.content == "print('hello')"
 
 
 # ---------------------------------------------------------------------------
@@ -197,14 +227,14 @@ def test_generated_file_strips_whitespace():
 
 
 def test_schema_rejects_duplicate_files():
-    file = GeneratedCodeFile(
+    generated_file = GeneratedCodeFile(
         filename="app/main.py",
         content="print('hello')",
     )
 
     with pytest.raises(ValueError):
         MultiFileCodeGenerationSchema(
-            files=[file, file]
+            files=[generated_file, generated_file]
         )
 
 
@@ -295,9 +325,7 @@ def test_schema_rejects_duplicate_paths_with_different_content():
 
 
 def test_node_requires_requirements(state):
-    with pytest.raises(
-        WorkflowStateError
-    ):
+    with pytest.raises(WorkflowStateError):
         asyncio.run(
             code_generation_node(state)
         )
@@ -311,9 +339,7 @@ def test_node_requires_design_context(state):
         ],
     }
 
-    with pytest.raises(
-        WorkflowStateError
-    ):
+    with pytest.raises(WorkflowStateError):
         asyncio.run(
             code_generation_node(
                 state_with_requirements
@@ -329,9 +355,7 @@ async def test_node_requires_non_empty_requirements(
         "extracted_requirements": [],
     }
 
-    with pytest.raises(
-        WorkflowStateError
-    ):
+    with pytest.raises(WorkflowStateError):
         await code_generation_node(
             empty_requirements_state
         )
@@ -345,9 +369,7 @@ async def test_node_requires_none_requirements_rejection(
         "extracted_requirements": None,
     }
 
-    with pytest.raises(
-        WorkflowStateError
-    ):
+    with pytest.raises(WorkflowStateError):
         await code_generation_node(
             none_requirements_state
         )
@@ -361,9 +383,7 @@ async def test_node_requires_design_tokens(
         "design_tokens": {},
     }
 
-    with pytest.raises(
-        WorkflowStateError
-    ):
+    with pytest.raises(WorkflowStateError):
         await code_generation_node(
             missing_design_tokens_state
         )
@@ -382,9 +402,7 @@ async def test_node_requires_accessibility_requirements(
         "accessibility_requirements": [],
     }
 
-    with pytest.raises(
-        WorkflowStateError
-    ):
+    with pytest.raises(WorkflowStateError):
         await code_generation_node(
             missing_accessibility_state
         )
@@ -397,6 +415,7 @@ async def test_node_requires_accessibility_requirements(
 
 async def test_node_sets_current_step(
     state_with_design_context,
+    mock_language_model,
 ):
     result = await code_generation_node(
         state_with_design_context
@@ -410,6 +429,7 @@ async def test_node_sets_current_step(
 
 async def test_node_sets_previous_step(
     state_with_design_context,
+    mock_language_model,
 ):
     result = await code_generation_node(
         state_with_design_context
@@ -423,23 +443,17 @@ async def test_node_sets_previous_step(
 
 async def test_node_does_not_mutate_original_state(
     state_with_design_context,
+    mock_language_model,
 ):
-    original_step = (
-        state_with_design_context[
-            "current_step"
-        ]
+    original_state = deepcopy(
+        state_with_design_context
     )
 
     await code_generation_node(
         state_with_design_context
     )
 
-    assert (
-        state_with_design_context[
-            "current_step"
-        ]
-        == original_step
-    )
+    assert state_with_design_context == original_state
 
 
 # ---------------------------------------------------------------------------
@@ -449,6 +463,7 @@ async def test_node_does_not_mutate_original_state(
 
 async def test_node_persists_generated_files(
     state_with_design_context,
+    mock_language_model,
 ):
     result = await code_generation_node(
         state_with_design_context
@@ -463,23 +478,21 @@ async def test_node_persists_generated_files(
 
 async def test_node_generated_files_have_safe_paths(
     state_with_design_context,
+    mock_language_model,
 ):
     result = await code_generation_node(
         state_with_design_context
     )
 
-    for filename in result[
-        "generated_code_files"
-    ]:
-        assert not filename.startswith(
-            "/"
-        )
+    for filename in result["generated_code_files"]:
+        assert not filename.startswith("/")
         assert ".." not in filename
         assert filename.strip()
 
 
 async def test_node_generated_files_have_non_empty_content(
     state_with_design_context,
+    mock_language_model,
 ):
     result = await code_generation_node(
         state_with_design_context
@@ -493,17 +506,14 @@ async def test_node_generated_files_have_non_empty_content(
 
 async def test_node_generated_file_count_is_bounded(
     state_with_design_context,
+    mock_language_model,
 ):
     result = await code_generation_node(
         state_with_design_context
     )
 
     assert (
-        len(
-            result[
-                "generated_code_files"
-            ]
-        )
+        len(result["generated_code_files"])
         <= 50
     )
 
@@ -514,7 +524,7 @@ async def test_node_generated_file_count_is_bounded(
 
 
 if __name__ == "__main__":
-    asyncio.run(
+    raise SystemExit(
         pytest.main(
             [
                 __file__,

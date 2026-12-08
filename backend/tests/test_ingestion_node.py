@@ -384,13 +384,14 @@ async def test_ingestion_node_does_not_expose_document_contents(
 # Ingestion validation failures
 # ---------------------------------------------------------------------------
 
-
 async def test_ingestion_node_fails_on_empty_brief():
     state = create_initial_state(
         execution_id="wf_123",
         brief_id="brief_456",
-        raw_brief_text="   ",
+        raw_brief_text="Build a dashboard.",
     )
+
+    state["raw_brief_text"] = "   "
 
     result = await ingestion_node(state)
 
@@ -400,7 +401,6 @@ async def test_ingestion_node_fails_on_empty_brief():
     )
     assert result["current_error"]
     assert result["recoverable_error"] is False
-
 
 async def test_ingestion_node_fails_on_missing_brief():
     state = create_initial_state(

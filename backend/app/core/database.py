@@ -13,7 +13,8 @@ Security rules:
 - Never log or expose the full database URL, password, query string, or
   connection string.
 - Redact credentials in diagnostics and error messages.
-- Require PostgreSQL with the asyncpg driver.
+- Require PostgreSQL with the asyncpg driver outside tests.
+- Use SQLite with aiosqlite only when `APP_ENV` is `test`.
 - Use TLS in production unless an operator explicitly configures another SSL
   mode.
 - Keep pool sizes bounded to prevent connection exhaustion.
@@ -36,8 +37,7 @@ from sqlalchemy.ext.asyncio import (
 )
 from sqlalchemy.orm import DeclarativeBase
 
-from app.config import settings
-
+from app.core.config import settings
 
 logger = logging.getLogger("agentic_bridge.database")
 
@@ -46,13 +46,8 @@ logger = logging.getLogger("agentic_bridge.database")
 # Constants
 # ---------------------------------------------------------------------------
 
-SUPPORTED_DATABASE_SCHEMES: Final[tuple[str, ...]] = (
-    "postgres",
-    "postgresql",
-    "postgresql+asyncpg",
-)
-
 ASYNC_POSTGRES_SCHEME: Final[str] = "postgresql+asyncpg"
+SQLITE_ASYNC_SCHEME: Final[str] = "sqlite+aiosqlite"
 
 SUPPORTED_SSL_MODES: Final[tuple[str, ...]] = (
     "disable",
@@ -94,8 +89,8 @@ SENSITIVE_QUERY_KEYS: Final[frozenset[str]] = frozenset(
     }
 )
 
-REDACTED_CREDENTIAL = "[REDACTED]"
-REDACTED_DATABASE_URL = "[REDACTED_DATABASE_URL]"
+REDACTED_CREDENTIAL: Final[str] = "[REDACTED]"
+REDACTED_DATABASE_URL: Final[str] = "[REDACTED_DATABASE_URL]"
 
 
 # ---------------------------------------------------------------------------
@@ -104,34 +99,36 @@ REDACTED_DATABASE_URL = "[REDACTED_DATABASE_URL]"
 
 
 class DatabaseNotConfiguredError(RuntimeError):
-    """Raised when a valid asynchronous database URL cannot be resolved."""
+    """
+    Raised when a valid asynchronous database URL cannot be resolved.
+
+    This prevents the application from silently starting with an unusable
+    database connection.
+    """
 
 
 # ---------------------------------------------------------------------------
 # URL normalization and validation
 # ---------------------------------------------------------------------------
 
-
 def _normalize_async_database_url(
     raw_url: str | None,
 ) -> str:
     """
-    Normalize common PostgreSQL URL formats for SQLAlchemy asyncpg.
+    Normalize supported asynchronous database URLs.
 
-    Supported inputs:
-    - postgresql+asyncpg://user:password@host:port/database
-    - postgresql://user:password@host:port/database
-    - postgres://user:password@host:port/database
 
-    Render, Heroku, Supabase, and many hosted PostgreSQL providers may return
-    `postgres://` or `postgresql://`; SQLAlchemy asyncpg requires the
-    `postgresql+asyncpg://` dialect.
+    PostgreSQL URLs are normalized to use the asyncpg driver. SQLite async
+    URLs are accepted only when the application explicitly runs in test mode.
+
 
     Args:
         raw_url: Database URL supplied by configuration.
 
+
     Returns:
-        A normalized async PostgreSQL database URL.
+        A normalized asynchronous database URL.
+
 
     Raises:
         DatabaseNotConfiguredError: If the URL is missing, malformed, or uses
@@ -142,12 +139,15 @@ def _normalize_async_database_url(
             "DATABASE_URL must be a PostgreSQL URL compatible with asyncpg."
         )
 
+
     url = raw_url.strip()
+
 
     if not url:
         raise DatabaseNotConfiguredError(
             "DATABASE_URL must not be empty."
         )
+
 
     try:
         parsed_url = urlsplit(url)
@@ -156,36 +156,73 @@ def _normalize_async_database_url(
             "DATABASE_URL is malformed."
         ) from exc
 
+
     scheme = parsed_url.scheme.strip().lower()
 
-    if scheme not in SUPPORTED_DATABASE_SCHEMES:
+
+    if (
+        settings.APP_ENV == "test"
+        and scheme == SQLITE_ASYNC_SCHEME
+    ):
+        if not parsed_url.path or parsed_url.path == "/":
+            raise DatabaseNotConfiguredError(
+                "SQLite DATABASE_URL must include a database file path."
+            )
+
+
+        return url
+
+
+    supported_postgres_schemes = {
+        "postgres",
+        "postgresql",
+        "postgresql+psycopg",
+        ASYNC_POSTGRES_SCHEME,
+    }
+
+
+    if scheme not in supported_postgres_schemes:
         raise DatabaseNotConfiguredError(
-            "DATABASE_URL must use a PostgreSQL URL compatible with asyncpg."
+            "DATABASE_URL must use a supported PostgreSQL URL."
         )
+
 
     if not parsed_url.netloc:
         raise DatabaseNotConfiguredError(
             "DATABASE_URL must include a database host."
         )
 
-    if not parsed_url.username or not parsed_url.password:
+
+    if "@" not in parsed_url.netloc:
         raise DatabaseNotConfiguredError(
             "DATABASE_URL must include database credentials."
         )
 
+
+
+    credentials = parsed_url.netloc.split("@", 1)[0]
+
+
+
+    if ":" not in credentials:
+        raise DatabaseNotConfiguredError(
+            "DATABASE_URL must include a password."
+        )
+
+
+
     if scheme == ASYNC_POSTGRES_SCHEME:
         return url
 
-    # Preserve the path and query string while replacing only the scheme.
-    normalized_url = urlunsplit(
-        (
-            ASYNC_POSTGRES_SCHEME,
-            parsed_url.netloc,
-            parsed_url.path,
-            parsed_url.query,
-            parsed_url.fragment,
-        )
+
+
+    normalized_url = url.replace(
+        f"{scheme}://",
+        f"{ASYNC_POSTGRES_SCHEME}://",
+        1,
     )
+
+
 
     return normalized_url
 
@@ -194,28 +231,61 @@ def _validate_database_url(
     database_url: str | None,
 ) -> str:
     """
-    Validate that a database URL uses the async PostgreSQL dialect.
+    Validate that a database URL uses a supported asynchronous dialect.
+
 
     Args:
         database_url: Database URL to validate.
 
+
     Returns:
         The validated database URL.
 
-    Raises:
-        DatabaseNotConfiguredError: If the URL does not use async PostgreSQL.
-    """
-    normalized_url = _normalize_async_database_url(database_url)
 
-    if not normalized_url.startswith(
-        f"{ASYNC_POSTGRES_SCHEME}://"
+    Raises:
+        DatabaseNotConfiguredError: If the URL does not use a supported
+            asynchronous database dialect.
+    """
+    if database_url is None or not isinstance(database_url, str):
+        raise DatabaseNotConfiguredError(
+            "DATABASE_URL must be a PostgreSQL URL compatible with asyncpg."
+        )
+
+
+    url = database_url.strip()
+
+
+    if not url:
+        raise DatabaseNotConfiguredError(
+            "DATABASE_URL must not be empty."
+        )
+
+
+    try:
+        parsed_url = urlsplit(url)
+    except ValueError as exc:
+        raise DatabaseNotConfiguredError(
+            "DATABASE_URL is malformed."
+        ) from exc
+
+
+    scheme = parsed_url.scheme.strip().lower()
+
+
+    if (
+        settings.APP_ENV == "test"
+        and scheme == SQLITE_ASYNC_SCHEME
     ):
+        return _normalize_async_database_url(url)
+
+
+    if scheme != ASYNC_POSTGRES_SCHEME:
         raise DatabaseNotConfiguredError(
             "DATABASE_URL must use the postgresql+asyncpg dialect."
         )
 
-    return normalized_url
 
+    return _normalize_async_database_url(url)
 
 def _mask_database_url(
     database_url: str | None,
@@ -243,33 +313,35 @@ def _mask_database_url(
     if not parsed_url.netloc:
         return REDACTED_DATABASE_URL
 
+    safe_query_pairs: list[tuple[str, str]] = []
+
     try:
-        safe_query_pairs = [
-            (key, REDACTED_CREDENTIAL)
-            if key.lower() in SENSITIVE_QUERY_KEYS
-            else (key, value)
-            for key, value in parse_qsl(
-                parsed_url.query,
-                keep_blank_values=True,
-            )
-        ]
+        for key, value in parse_qsl(
+            parsed_url.query,
+            keep_blank_values=True,
+        ):
+            if key.lower() in SENSITIVE_QUERY_KEYS:
+                safe_query_pairs.append((key, REDACTED_CREDENTIAL))
+            else:
+                safe_query_pairs.append((key, value))
     except ValueError:
         safe_query_pairs = []
 
     safe_query = urlencode(safe_query_pairs)
 
-    if parsed_url.username and parsed_url.password:
-        netloc = (
-            f"{parsed_url.username}:{REDACTED_CREDENTIAL}"
-            f"@{parsed_url.hostname or ''}"
-        )
+    username = parsed_url.username or ""
+    password = parsed_url.password or ""
+
+    if username or password:
+        netloc = f"{username or 'user'}:{REDACTED_CREDENTIAL}@"
+        netloc += parsed_url.hostname or ""
 
         if parsed_url.port:
             netloc = f"{netloc}:{parsed_url.port}"
     else:
         netloc = parsed_url.netloc
 
-    return urlunsplit(
+    masked_url = urlunsplit(
         (
             parsed_url.scheme,
             netloc,
@@ -278,6 +350,11 @@ def _mask_database_url(
             "",
         )
     )
+
+    if password and password in masked_url:
+        return REDACTED_DATABASE_URL
+
+    return masked_url
 
 
 # ---------------------------------------------------------------------------
@@ -306,14 +383,18 @@ def _is_production_environment(
 def _get_ssl_mode(
     *,
     environment: str | None,
-    configured_ssl_mode: str | None,
+    configured_ssl_mode: str | None = None,
 ) -> str:
     """
     Resolve the PostgreSQL SSL mode.
 
+    Production requires TLS by default. Non-production environments use
+    `prefer` so local development remains straightforward while still using
+    TLS when the server supports it.
+
     Args:
         environment: Deployment environment.
-        configured_ssl_mode: Explicit SSL mode from configuration.
+        configured_ssl_mode: Explicitly configured SSL mode.
 
     Returns:
         A supported PostgreSQL SSL mode.
@@ -321,16 +402,16 @@ def _get_ssl_mode(
     Raises:
         DatabaseNotConfiguredError: If the configured SSL mode is unsupported.
     """
-    if configured_ssl_mode:
-        normalized_ssl_mode = configured_ssl_mode.strip().lower()
+    if configured_ssl_mode is not None:
+        normalized_mode = configured_ssl_mode.strip().lower()
 
-        if normalized_ssl_mode not in SUPPORTED_SSL_MODES:
+        if normalized_mode not in SUPPORTED_SSL_MODES:
             raise DatabaseNotConfiguredError(
-                "DATABASE_SSL_MODE must be one of: "
-                + ", ".join(SUPPORTED_SSL_MODES)
+                "Unsupported database SSL mode: "
+                f"{configured_ssl_mode!r}."
             )
 
-        return normalized_ssl_mode
+        return normalized_mode
 
     if _is_production_environment(environment):
         return DEFAULT_SSL_MODE_PRODUCTION
@@ -346,10 +427,10 @@ def _build_engine_arguments(
     pool_timeout_seconds: int,
     pool_recycle_seconds: int,
     database_echo: bool,
-    database_ssl_mode: str | None = None,
+    configured_ssl_mode: str | None = None,
 ) -> dict[str, Any]:
     """
-    Build bounded SQLAlchemy async-engine arguments.
+    Build bounded SQLAlchemy async-engine arguments for PostgreSQL.
 
     Args:
         environment: Deployment environment.
@@ -358,18 +439,15 @@ def _build_engine_arguments(
         pool_timeout_seconds: Seconds to wait for a pooled connection.
         pool_recycle_seconds: Seconds before a connection is recycled.
         database_echo: Whether to emit SQL debugging output.
-        database_ssl_mode: Optional explicit PostgreSQL SSL mode.
+        configured_ssl_mode: Explicit PostgreSQL SSL mode.
 
     Returns:
         Keyword arguments for `create_async_engine`.
 
     Raises:
-        DatabaseNotConfiguredError: If pool settings are invalid.
+        DatabaseNotConfiguredError: If pool or SSL settings are invalid.
     """
-    if not isinstance(pool_size, int) or isinstance(
-        pool_size,
-        bool,
-    ):
+    if not isinstance(pool_size, int) or isinstance(pool_size, bool):
         raise DatabaseNotConfiguredError(
             "Database pool size must be an integer."
         )
@@ -380,10 +458,7 @@ def _build_engine_arguments(
             f"and {MAX_POOL_SIZE}."
         )
 
-    if not isinstance(max_overflow, int) or isinstance(
-        max_overflow,
-        bool,
-    ):
+    if not isinstance(max_overflow, int) or isinstance(max_overflow, bool):
         raise DatabaseNotConfiguredError(
             "Database max overflow must be an integer."
         )
@@ -394,10 +469,10 @@ def _build_engine_arguments(
             f"and {MAX_MAX_OVERFLOW}."
         )
 
-    if not isinstance(
+    if not isinstance(pool_timeout_seconds, int) or isinstance(
         pool_timeout_seconds,
-        int,
-    ) or isinstance(pool_timeout_seconds, bool):
+        bool,
+    ):
         raise DatabaseNotConfiguredError(
             "Database pool timeout must be an integer."
         )
@@ -413,10 +488,10 @@ def _build_engine_arguments(
             f"{MAX_POOL_TIMEOUT_SECONDS} seconds."
         )
 
-    if not isinstance(
+    if not isinstance(pool_recycle_seconds, int) or isinstance(
         pool_recycle_seconds,
-        int,
-    ) or isinstance(pool_recycle_seconds, bool):
+        bool,
+    ):
         raise DatabaseNotConfiguredError(
             "Database pool recycle interval must be an integer."
         )
@@ -434,7 +509,7 @@ def _build_engine_arguments(
 
     ssl_mode = _get_ssl_mode(
         environment=environment,
-        configured_ssl_mode=database_ssl_mode,
+        configured_ssl_mode=configured_ssl_mode,
     )
 
     return {
@@ -455,58 +530,40 @@ def _build_engine_arguments(
     }
 
 
-def _resolve_database_url() -> str:
+def _build_sqlite_engine_arguments(
+    *,
+    database_echo: bool,
+) -> dict[str, Any]:
     """
-    Resolve the database URL from explicit `DATABASE_URL` or `POSTGRES_*`
-    settings.
+    Build SQLAlchemy async-engine arguments for SQLite test databases.
+
+    SQLite does not support the PostgreSQL connection-pool settings or the
+    asyncpg-specific connection arguments used by the production engine.
+
+    Args:
+        database_echo: Whether to emit SQL debugging output.
 
     Returns:
-        A normalized async PostgreSQL database URL.
+        Keyword arguments for `create_async_engine`.
+    """
+    return {
+        "echo": bool(database_echo),
+        "future": True,
+    }
+
+
+def _resolve_database_url() -> str:
+    """
+    Resolve the database URL from application settings.
+
+    Returns:
+        A normalized asynchronous database URL.
 
     Raises:
         DatabaseNotConfiguredError: If no valid database URL can be resolved.
     """
-    if getattr(settings, "DATABASE_URL", None):
-        return _normalize_async_database_url(
-            str(settings.DATABASE_URL)
-        )
-
-    postgres_user = getattr(settings, "POSTGRES_USER", None)
-    postgres_password = getattr(
-        settings,
-        "POSTGRES_PASSWORD",
-        None,
-    )
-    postgres_host = getattr(settings, "POSTGRES_HOST", None)
-    postgres_port = getattr(settings, "POSTGRES_PORT", None)
-    postgres_db = getattr(settings, "POSTGRES_DB", None)
-
-    if all(
-        (
-            postgres_user,
-            postgres_password,
-            postgres_host,
-            postgres_port,
-            postgres_db,
-        )
-    ):
-        assembled_url = (
-            f"postgresql://{postgres_user}:{postgres_password}"
-            f"@{postgres_host}:{postgres_port}/{postgres_db}"
-        )
-
-        return _normalize_async_database_url(assembled_url)
-
-    fallback_url = getattr(
-        settings,
-        "SQLALCHEMY_DATABASE_URI",
-        None,
-    )
-
-    if fallback_url:
-        return _normalize_async_database_url(
-            str(fallback_url)
-        )
+    if settings.DATABASE_URL:
+        return _normalize_async_database_url(settings.DATABASE_URL)
 
     raise DatabaseNotConfiguredError(
         "DATABASE_URL is not configured."
@@ -514,50 +571,93 @@ def _resolve_database_url() -> str:
 
 
 # ---------------------------------------------------------------------------
-# Engine and session factory
+# Lazy engine and session factory
 # ---------------------------------------------------------------------------
 
+_engine: Any | None = None
+_session_factory: async_sessionmaker[AsyncSession] | None = None
 
-DATABASE_URL: Final[str] = _resolve_database_url()
 
-_engine_arguments = _build_engine_arguments(
-    environment=getattr(settings, "ENVIRONMENT", None),
-    pool_size=getattr(settings, "DB_POOL_SIZE", 10),
-    max_overflow=getattr(settings, "DB_MAX_OVERFLOW", 20),
-    pool_timeout_seconds=getattr(
-        settings,
-        "DB_POOL_TIMEOUT_SECONDS",
-        30,
-    ),
-    pool_recycle_seconds=getattr(
-        settings,
-        "DB_POOL_RECYCLE_SECONDS",
-        1_800,
-    ),
-    database_echo=getattr(settings, "DB_ECHO", False),
-    database_ssl_mode=getattr(
-        settings,
-        "DATABASE_SSL_MODE",
-        None,
-    ),
-)
+def _get_database_url() -> str:
+    """Resolve and cache the normalized database URL."""
+    return _resolve_database_url()
 
-engine = create_async_engine(
-    DATABASE_URL,
-    **_engine_arguments,
-)
 
-AsyncSessionLocal = async_sessionmaker(
-    bind=engine,
-    class_=AsyncSession,
-    expire_on_commit=False,
-    autoflush=False,
-    autocommit=False,
-)
+def _get_engine() -> Any:
+    """Create the SQLAlchemy async engine on first use."""
+    global _engine
+
+    if _engine is not None:
+        return _engine
+
+    database_url = _get_database_url()
+    is_sqlite = database_url.startswith(f"{SQLITE_ASYNC_SCHEME}://")
+
+    if is_sqlite:
+        engine_arguments = _build_sqlite_engine_arguments(
+            database_echo=settings.DATABASE_ECHO,
+        )
+    else:
+        engine_arguments = _build_engine_arguments(
+            environment=settings.APP_ENV,
+            pool_size=settings.DATABASE_POOL_SIZE,
+            max_overflow=settings.DATABASE_MAX_OVERFLOW,
+            pool_timeout_seconds=settings.DATABASE_POOL_TIMEOUT_SECONDS,
+            pool_recycle_seconds=settings.DATABASE_POOL_RECYCLE_SECONDS,
+            database_echo=settings.DATABASE_ECHO,
+        )
+
+    _engine = create_async_engine(
+        database_url,
+        **engine_arguments,
+    )
+
+    return _engine
+
+
+def _get_session_factory() -> async_sessionmaker[AsyncSession]:
+    """Create the async session factory on first use."""
+    global _session_factory
+
+    if _session_factory is None:
+        _session_factory = async_sessionmaker(
+            bind=_get_engine(),
+            class_=AsyncSession,
+            expire_on_commit=False,
+            autoflush=False,
+            autocommit=False,
+        )
+
+    return _session_factory
+
+
+def __getattr__(name: str) -> Any:
+    """
+    Provide backward-compatible lazy access to database globals.
+
+    This prevents database configuration errors from occurring during module
+    import and allows tests to configure settings before the engine is created.
+    """
+    if name == "DATABASE_URL":
+        return _get_database_url()
+
+    if name == "engine":
+        return _get_engine()
+
+    if name == "AsyncSessionLocal":
+        return _get_session_factory()
+
+    raise AttributeError(
+        f"module {__name__!r} has no attribute {name!r}"
+    )
 
 
 class Base(DeclarativeBase):
-    """Declarative base for all SQLAlchemy ORM models."""
+    """
+    Declarative base for all SQLAlchemy ORM models.
+
+    SQLAlchemy registers model tables and metadata through this shared base.
+    """
 
 
 # ---------------------------------------------------------------------------
@@ -577,7 +677,7 @@ async def get_db() -> AsyncGenerator[AsyncSession, None]:
     Yields:
         An async SQLAlchemy session.
     """
-    async with AsyncSessionLocal() as session:
+    async with _get_session_factory()() as session:
         try:
             yield session
         except Exception:
@@ -602,7 +702,7 @@ async def get_transactional_session() -> AsyncGenerator[
     Raises:
         SQLAlchemyError: If the transaction cannot be committed.
     """
-    async with AsyncSessionLocal() as session:
+    async with _get_session_factory()() as session:
         try:
             yield session
             await session.commit()
@@ -631,6 +731,8 @@ async def check_database_connection() -> bool:
         `True` when the database accepts a simple query; otherwise `False`.
     """
     try:
+        engine = _get_engine()
+
         async with engine.connect() as connection:
             await connection.execute(text("SELECT 1"))
 
@@ -645,8 +747,19 @@ async def check_database_connection() -> bool:
 
 
 async def dispose_engine() -> None:
-    """Dispose all pooled database connections during shutdown."""
-    await engine.dispose()
+    """
+    Dispose all pooled database connections during application shutdown.
+
+    This prevents lingering connections after the process exits.
+    """
+    global _engine
+    global _session_factory
+
+    if _engine is not None:
+        await _engine.dispose()
+
+    _engine = None
+    _session_factory = None
 
     logger.info(
         "database_engine_disposed",
@@ -667,35 +780,27 @@ def get_database_metadata() -> dict[str, Any]:
     Returns:
         A dictionary of non-sensitive database diagnostics.
     """
+    database_url = _get_database_url()
+    engine = _get_engine()
+    is_sqlite = database_url.startswith(f"{SQLITE_ASYNC_SCHEME}://")
+
     pool_status = getattr(engine.pool, "status", None)
 
-    return {
-        "database_scheme": ASYNC_POSTGRES_SCHEME,
-        "database_url": _mask_database_url(DATABASE_URL),
-        "environment": getattr(
-            settings,
-            "ENVIRONMENT",
-            None,
+    metadata: dict[str, Any] = {
+        "database_scheme": (
+            SQLITE_ASYNC_SCHEME
+            if is_sqlite
+            else ASYNC_POSTGRES_SCHEME
         ),
-        "pool_size": _engine_arguments["pool_size"],
-        "max_overflow": _engine_arguments["max_overflow"],
-        "pool_timeout_seconds": _engine_arguments[
-            "pool_timeout"
-        ],
-        "pool_recycle_seconds": _engine_arguments[
-            "pool_recycle"
-        ],
-        "pool_pre_ping": _engine_arguments[
-            "pool_pre_ping"
-        ],
-        "echo": _engine_arguments["echo"],
-        "ssl_mode": _engine_arguments["connect_args"][
-            "ssl"
-        ],
+        "database_url": _mask_database_url(database_url),
+        "environment": settings.APP_ENV,
+        "echo": engine.echo,
         "pool_status": (
             pool_status() if callable(pool_status) else None
         ),
     }
+
+    return metadata
 
 
 def get_database_url_masked() -> str:
@@ -705,4 +810,4 @@ def get_database_url_masked() -> str:
     Returns:
         A database URL with credentials and sensitive query values redacted.
     """
-    return _mask_database_url(DATABASE_URL)
+    return _mask_database_url(_get_database_url())

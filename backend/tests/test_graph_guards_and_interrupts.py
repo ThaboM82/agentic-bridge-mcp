@@ -21,6 +21,7 @@ from app.core.enums import (
 )
 from app.core.exceptions import ValidationError
 from app.graph.guards import (
+    ROUTE_CANCELLED,
     ROUTE_CONTINUE,
     ROUTE_FAILED,
     ROUTE_HUMAN_REVIEW,

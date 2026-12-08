@@ -1,9 +1,11 @@
 """
 CRUD operations for immutable audit log events.
 
+
 Audit records should capture security-relevant and business-critical events,
 such as authentication changes, approval decisions, workflow publication,
 document deletion, and administrative actions.
+
 
 Responsibilities:
 - Create immutable audit events.
@@ -11,22 +13,28 @@ Responsibilities:
 - List events with pagination and time-range filters.
 - Map database failures to stable application exceptions.
 
+
 Non-goals:
 - Do not update or delete audit records through normal application flows.
 - Do not store passwords, API keys, tokens, raw prompts, or full request bodies.
 """
 
+
 from __future__ import annotations
 
+
+import json
 import logging
 from collections.abc import Sequence
 from datetime import datetime, timezone
 from typing import Any
 from uuid import UUID
 
+
 from sqlalchemy import and_, func, select
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
+
 
 from app.core.exceptions import (
     DatabaseIntegrityError,
@@ -34,12 +42,13 @@ from app.core.exceptions import (
     PersistenceError,
     ValidationError,
 )
-from app.core.pagination import Page, PaginationParams
+from app.schemas.common import Page, PaginationParams
 from app.crud.base import create_record, get_by_id_or_404
 from app.models.audit_log_model import AuditLogModel
 
 
 logger = logging.getLogger("agentic_bridge.crud.audit_log")
+
 
 MAX_EVENT_TYPE_LENGTH = 100
 MAX_ACTOR_LENGTH = 128
@@ -47,13 +56,42 @@ MAX_RESOURCE_TYPE_LENGTH = 100
 MAX_RESOURCE_ID_LENGTH = 128
 MAX_IP_ADDRESS_LENGTH = 64
 MAX_USER_AGENT_LENGTH = 512
-MAX_METADATA_JSON_CHARS = 16_000
+MAX_METADATA_JSON_CHARS = 1_024
+
+
+SENSITIVE_METADATA_KEYS = frozenset(
+    {
+        "password",
+        "secret",
+        "secret_key",
+        "api_key",
+        "apikey",
+        "token",
+        "access_token",
+        "refresh_token",
+        "authorization",
+        "credential",
+        "cookie",
+        "private_key",
+        "database_url",
+        "connection_string",
+        "prompt",
+        "completion",
+        "messages",
+        "embedding",
+        "vector",
+        "generated_code",
+        "signed_url",
+        "storage_url",
+        "file_url",
+        "download_url",
+    }
+)
 
 
 # ---------------------------------------------------------------------------
 # Validation helpers
 # ---------------------------------------------------------------------------
-
 
 def _normalize_audit_id(audit_id: str | UUID) -> UUID:
     """Validate and normalize an audit-event ID."""
@@ -65,10 +103,10 @@ def _normalize_audit_id(audit_id: str | UUID) -> UUID:
 
     try:
         return UUID(audit_id.strip())
-    except ValueError as exc:
+    except ValueError as error:
         raise ValidationError(
             "audit_id must be a valid UUID."
-        ) from exc
+        ) from error
 
 
 def _validate_required_text(
@@ -115,49 +153,69 @@ def _validate_optional_text(
     return normalized
 
 
-def _validate_metadata(metadata: dict[str, Any] | None) -> dict[str, Any]:
+def _contains_sensitive_metadata_key(
+    value: Any,
+) -> bool:
+    """Return whether metadata contains a sensitive key at any depth."""
+    if isinstance(value, dict):
+        for key, child_value in value.items():
+            normalized_key = str(key).strip().lower()
+
+            if normalized_key in SENSITIVE_METADATA_KEYS:
+                return True
+
+            if _contains_sensitive_metadata_key(child_value):
+                return True
+
+        return False
+
+    if isinstance(value, (list, tuple, set)):
+        return any(
+            _contains_sensitive_metadata_key(child_value)
+            for child_value in value
+        )
+
+    return False
+
+
+def _validate_metadata(
+    metadata: dict[str, Any],
+) -> dict[str, Any]:
     """
     Validate audit metadata.
 
-    Rejects obviously sensitive keys and bounds the serialized payload size.
+    Rejects non-object metadata, sensitive keys at any nesting level, and
+    metadata whose JSON serialization exceeds the configured size limit.
     """
-    if metadata is None:
-        return {}
-
     if not isinstance(metadata, dict):
-        raise ValidationError("Audit metadata must be an object.")
+        raise ValidationError(
+            "Audit metadata must be an object.",
+        )
 
-    sensitive_keys = {
-        "password",
-        "secret",
-        "secret_key",
-        "api_key",
-        "apikey",
-        "token",
-        "access_token",
-        "refresh_token",
-        "authorization",
-        "cookie",
-        "database_url",
-        "connection_string",
-    }
-
-    for key in metadata:
-        if str(key).lower() in sensitive_keys:
-            raise ValidationError(
-                f"Sensitive field '{key}' cannot be stored in audit metadata."
-            )
+    if _contains_sensitive_metadata_key(metadata):
+        raise ValidationError(
+            "Audit metadata contains a sensitive field and cannot be stored.",
+        )
 
     try:
-        serialized_length = len(str(metadata))
-    except Exception as exc:
+        serialized_metadata = json.dumps(
+            metadata,
+            ensure_ascii=False,
+            separators=(",", ":"),
+            default=str,
+        )
+    except (TypeError, ValueError) as error:
         raise ValidationError(
-            "Audit metadata must be JSON-serializable."
-        ) from exc
+            "Audit metadata must be JSON-serializable.",
+        ) from error
+
+    serialized_length = len(
+        serialized_metadata.encode("utf-8")
+    )
 
     if serialized_length > MAX_METADATA_JSON_CHARS:
         raise ValidationError(
-            "Audit metadata exceeds the maximum allowed size."
+            "Audit metadata exceeds the maximum allowed size.",
         )
 
     return metadata
@@ -179,7 +237,6 @@ def _apply_tenant_filter(query, tenant_id: str | None):
 # ---------------------------------------------------------------------------
 # Create
 # ---------------------------------------------------------------------------
-
 
 async def create_audit_event(
     db: AsyncSession,
@@ -291,7 +348,9 @@ async def create_audit_event(
         128,
     )
 
-    safe_metadata = _validate_metadata(metadata)
+    safe_metadata = _validate_metadata(
+        metadata if metadata is not None else {}
+    )
 
     audit_event = AuditLogModel(
         event_type=safe_event_type,
@@ -306,8 +365,7 @@ async def create_audit_event(
         user_agent=safe_user_agent,
         request_id=safe_request_id,
         workflow_id=safe_workflow_id,
-        metadata=safe_metadata,
-        occurred_at=_utc_now(),
+        event_metadata=safe_metadata,
     )
 
     audit_event = await create_record(db, audit_event)
@@ -329,7 +387,6 @@ async def create_audit_event(
 # Read
 # ---------------------------------------------------------------------------
 
-
 async def get_audit_event(
     db: AsyncSession,
     audit_id: str | UUID,
@@ -339,10 +396,12 @@ async def get_audit_event(
     """
     Retrieve an audit event by ID.
 
+
     Args:
         db: Active async database session.
         audit_id: Audit-event UUID.
         tenant_id: Optional tenant isolation filter.
+
 
     Returns:
         The audit event, or `None` when it does not exist or belongs to
@@ -370,13 +429,16 @@ async def get_audit_event_or_404(
     """
     Retrieve an audit event by ID or raise `NotFoundError`.
 
+
     Args:
         db: Active async database session.
         audit_id: Audit-event UUID.
         tenant_id: Optional tenant isolation filter.
 
+
     Returns:
         The matching audit event.
+
 
     Raises:
         NotFoundError: If the event does not exist or is outside the tenant.
@@ -409,11 +471,12 @@ async def list_audit_events(
     workflow_id: str | None = None,
     request_id: str | None = None,
     outcome: str | None = None,
-    occurred_after: datetime | None = None,
-    occurred_before: datetime | None = None,
+    created_after: datetime | None = None,
+    created_before: datetime | None = None,
 ) -> Page[AuditLogModel]:
     """
     Retrieve a paginated, filtered list of audit events.
+
 
     Args:
         db: Active async database session.
@@ -427,8 +490,9 @@ async def list_audit_events(
         workflow_id: Optional workflow filter.
         request_id: Optional request-correlation filter.
         outcome: Optional outcome filter.
-        occurred_after: Optional inclusive lower occurred-at bound.
-        occurred_before: Optional inclusive upper occurred-at bound.
+        created_after: Optional inclusive lower created-at bound.
+        created_before: Optional inclusive upper created-at bound.
+
 
     Returns:
         A `Page` containing audit events and pagination metadata.
@@ -464,11 +528,11 @@ async def list_audit_events(
     if outcome:
         filters.append(AuditLogModel.outcome == outcome.strip().lower())
 
-    if occurred_after is not None:
-        filters.append(AuditLogModel.occurred_at >= occurred_after)
+    if created_after is not None:
+        filters.append(AuditLogModel.created_at >= created_after)
 
-    if occurred_before is not None:
-        filters.append(AuditLogModel.occurred_at <= occurred_before)
+    if created_before is not None:
+        filters.append(AuditLogModel.created_at <= created_before)
 
     count_query = select(func.count()).select_from(AuditLogModel)
 
@@ -479,7 +543,7 @@ async def list_audit_events(
     total = int(count_result.scalar_one())
 
     query = select(AuditLogModel).order_by(
-        AuditLogModel.occurred_at.desc(),
+        AuditLogModel.created_at.desc(),
         AuditLogModel.id.desc(),
     )
 
@@ -511,12 +575,14 @@ async def list_audit_events_by_resource(
     """
     Retrieve the audit history for a resource.
 
+
     Args:
         db: Active async database session.
         resource_type: Resource category.
         resource_id: Resource identifier.
         tenant_id: Optional tenant isolation filter.
         limit: Maximum number of events to return.
+
 
     Returns:
         Audit events for the resource, newest first.
@@ -543,7 +609,7 @@ async def list_audit_events_by_resource(
     query = _apply_tenant_filter(query, tenant_id)
 
     query = query.order_by(
-        AuditLogModel.occurred_at.desc(),
+        AuditLogModel.created_at.desc(),
         AuditLogModel.id.desc(),
     ).limit(max(1, limit))
 
@@ -562,11 +628,13 @@ async def list_audit_events_by_actor(
     """
     Retrieve audit events created by an actor.
 
+
     Args:
         db: Active async database session.
         actor_id: User, service, or system identifier.
         tenant_id: Optional tenant isolation filter.
         limit: Maximum number of events to return.
+
 
     Returns:
         Audit events for the actor, newest first.
@@ -584,7 +652,7 @@ async def list_audit_events_by_actor(
     query = _apply_tenant_filter(query, tenant_id)
 
     query = query.order_by(
-        AuditLogModel.occurred_at.desc(),
+        AuditLogModel.created_at.desc(),
         AuditLogModel.id.desc(),
     ).limit(max(1, limit))
 
@@ -603,11 +671,13 @@ async def count_audit_events(
     """
     Count audit events matching optional filters.
 
+
     Args:
         db: Active async database session.
         tenant_id: Optional tenant isolation filter.
         event_type: Optional event-type filter.
         outcome: Optional outcome filter.
+
 
     Returns:
         Total matching audit-event count.

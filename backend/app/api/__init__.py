@@ -1,6 +1,17 @@
+"""AgenticBridge HTTP API package.
+
+
+This package exposes the application's legacy HTTP routers and aggregates the
+compatibility route modules under ``app.api.routes`` into a single router.
+
+The legacy routers remain the primary application interface. The compatibility
+router is available as ``routes_api_router`` for applications that want to use
+the newer ``app.api.routes`` modules without replacing the legacy API surface.
 """
-AgenticBridge HTTP API package.
-"""
+
+
+from __future__ import annotations
+
 
 from app.api.approvals import router as approvals_router
 from app.api.artifacts import router as artifacts_router
@@ -13,6 +24,10 @@ from app.api.usage import router as usage_router
 from app.api.users import router as users_router
 from app.api.workflow_router import router as workflow_router
 
+
+from app.api.routes import api_router as routes_api_router
+
+
 __all__ = [
     "approvals_router",
     "artifacts_router",
@@ -24,4 +39,5 @@ __all__ = [
     "usage_router",
     "users_router",
     "workflow_router",
+    "routes_api_router",
 ]

@@ -1,10 +1,25 @@
+from __future__ import annotations
+
+import re
 from datetime import datetime
 from enum import StrEnum
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, HttpUrl
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    HttpUrl,
+    field_validator,
+    model_validator,
+)
 
 from app.schemas.documents import DocumentCreate
+
+
+_INGESTION_JOB_ID_PATTERN = re.compile(
+    r"^ingest_[A-Za-z0-9_-]+$",
+)
 
 
 class IngestionJobStatus(StrEnum):
@@ -47,7 +62,10 @@ class DocumentMetadata(BaseModel):
     source_id: str | None = Field(
         default=None,
         max_length=255,
-        description="Provider-specific source identifier, such as a Google Drive file ID.",
+        description=(
+            "Provider-specific source identifier, such as a Google Drive "
+            "file ID."
+        ),
     )
     tenant_id: str | None = Field(
         default=None,
@@ -57,17 +75,51 @@ class DocumentMetadata(BaseModel):
     created_by: str | None = Field(
         default=None,
         max_length=255,
-        description="User or service identity that initiated ingestion.",
+        description=(
+            "User or service identity that initiated ingestion."
+        ),
     )
     tags: list[str] = Field(
         default_factory=list,
-        max_length=25,
+        max_length=50,
         description="User- or system-defined classification tags.",
     )
     custom_fields: dict[str, Any] = Field(
         default_factory=dict,
         description="Integration-specific metadata.",
     )
+
+    @field_validator("tags")
+    @classmethod
+    def normalize_tags(
+        cls,
+        value: list[str],
+    ) -> list[str]:
+        """Normalize, validate, and deduplicate document tags."""
+        normalized_tags: list[str] = []
+
+        for tag in value:
+            if not isinstance(tag, str):
+                raise ValueError(
+                    "Each tag must be a string."
+                )
+
+            normalized_tag = tag.strip().lower()
+
+            if not normalized_tag:
+                continue
+
+            if len(normalized_tag) > 100:
+                raise ValueError(
+                    "Each tag must be at most 100 characters."
+                )
+
+            if normalized_tag not in normalized_tags:
+                normalized_tags.append(
+                    normalized_tag,
+                )
+
+        return normalized_tags
 
 
 class IngestionDocumentCreate(DocumentCreate):
@@ -78,10 +130,51 @@ class IngestionDocumentCreate(DocumentCreate):
     provenance and access-control metadata.
     """
 
+    title: str = Field(
+        ...,
+        min_length=1,
+        max_length=255,
+        description="Document title.",
+    )
+
+    content: str = Field(
+        ...,
+        min_length=1,
+        description="Document content.",
+    )
+
     metadata: DocumentMetadata = Field(
         default_factory=DocumentMetadata,
-        description="Provenance and governance metadata for this document.",
+        description=(
+            "Provenance and governance metadata for this document."
+        ),
     )
+
+    @field_validator("title", "content", mode="before")
+    @classmethod
+    def normalize_required_text(
+        cls,
+        value: Any,
+    ) -> Any:
+        """Normalize required text fields before validation."""
+        if not isinstance(value, str):
+            return value
+
+        return value.strip()
+
+    @field_validator("title", "content")
+    @classmethod
+    def reject_blank_required_text(
+        cls,
+        value: str,
+    ) -> str:
+        """Reject blank required text fields."""
+        if not value:
+            raise ValueError(
+                "Value must not be blank."
+            )
+
+        return value
 
 
 class BatchIngestionRequest(BaseModel):
@@ -99,7 +192,8 @@ class BatchIngestionRequest(BaseModel):
         ge=1,
         le=100,
         description=(
-            "Number of documents to send to the embedding provider per request."
+            "Number of documents to send to the embedding provider "
+            "per request."
         ),
     )
 
@@ -107,13 +201,16 @@ class BatchIngestionRequest(BaseModel):
         default=2,
         ge=1,
         le=10,
-        description="Maximum number of embedding batches processed concurrently.",
+        description=(
+            "Maximum number of embedding batches processed concurrently."
+        ),
     )
 
     continue_on_error: bool = Field(
         default=True,
         description=(
-            "If true, continue processing remaining batches after a batch fails."
+            "If true, continue processing remaining batches after a batch "
+            "fails."
         ),
     )
 
@@ -122,15 +219,16 @@ class BatchIngestionRequest(BaseModel):
         min_length=8,
         max_length=128,
         description=(
-            "Optional client-supplied key to prevent duplicate ingestion jobs."
+            "Optional client-supplied key to prevent duplicate ingestion "
+            "jobs."
         ),
     )
 
     callback_url: HttpUrl | None = Field(
         default=None,
         description=(
-            "Optional HTTPS webhook called when the ingestion job reaches a "
-            "terminal state."
+            "Optional HTTPS webhook called when the ingestion job reaches "
+            "a terminal state."
         ),
     )
 
@@ -146,7 +244,10 @@ class IngestionBatchError(BaseModel):
 
     document_indexes: list[int] = Field(
         default_factory=list,
-        description="Zero-based indexes of documents affected in the original request.",
+        description=(
+            "Zero-based indexes of documents affected in the original "
+            "request."
+        ),
     )
 
     error_code: str = Field(
@@ -163,6 +264,20 @@ class IngestionBatchError(BaseModel):
         default=True,
         description="Whether the failure may succeed on retry.",
     )
+
+    @field_validator("error_code", "message")
+    @classmethod
+    def reject_blank_text(
+        cls,
+        value: str,
+    ) -> str:
+        """Reject blank error codes and messages."""
+        if not value.strip():
+            raise ValueError(
+                "Value must not be blank."
+            )
+
+        return value
 
 
 class IngestionJobResult(BaseModel):
@@ -188,12 +303,16 @@ class IngestionJobResult(BaseModel):
     skipped_document_count: int = Field(
         default=0,
         ge=0,
-        description="Number of documents skipped due to deduplication or policy.",
+        description=(
+            "Number of documents skipped due to deduplication or policy."
+        ),
     )
 
     errors: list[IngestionBatchError] = Field(
         default_factory=list,
-        description="Batch-level failures encountered during processing.",
+        description=(
+            "Batch-level failures encountered during processing."
+        ),
     )
 
     embedding_model: str | None = Field(
@@ -220,6 +339,7 @@ class IngestionJobResponse(BaseModel):
         ...,
         min_length=1,
         max_length=64,
+        pattern=r"^ingest_[A-Za-z0-9_-]+$",
         description="Unique ingestion job identifier.",
     )
 
@@ -249,7 +369,9 @@ class IngestionJobResponse(BaseModel):
     skipped_documents: int = Field(
         default=0,
         ge=0,
-        description="Number of documents skipped by deduplication or policy.",
+        description=(
+            "Number of documents skipped by deduplication or policy."
+        ),
     )
 
     current_batch: int = Field(
@@ -268,7 +390,9 @@ class IngestionJobResponse(BaseModel):
         default=0,
         ge=0,
         le=100,
-        description="Completion percentage based on processed documents.",
+        description=(
+            "Completion percentage based on processed documents."
+        ),
     )
 
     error_message: str | None = Field(
@@ -278,7 +402,10 @@ class IngestionJobResponse(BaseModel):
 
     result: IngestionJobResult | None = Field(
         default=None,
-        description="Detailed ingestion outcome, populated during and after processing.",
+        description=(
+            "Detailed ingestion outcome, populated during and after "
+            "processing."
+        ),
     )
 
     created_at: datetime = Field(
@@ -290,6 +417,18 @@ class IngestionJobResponse(BaseModel):
         ...,
         description="Time the ingestion job was last updated.",
     )
+
+    @model_validator(mode="after")
+    def validate_timestamps(
+        self,
+    ) -> "IngestionJobResponse":
+        """Ensure the update timestamp is not earlier than creation."""
+        if self.updated_at < self.created_at:
+            raise ValueError(
+                "updated_at must be greater than or equal to created_at."
+            )
+
+        return self
 
     @property
     def is_terminal(self) -> bool:
@@ -307,10 +446,13 @@ class IngestionJobCreatedResponse(BaseModel):
 
     job_id: str = Field(
         ...,
+        pattern=r"^ingest_[A-Za-z0-9_-]+$",
         description="Unique identifier for the created ingestion job.",
     )
 
-    status: Literal[IngestionJobStatus.QUEUED] = IngestionJobStatus.QUEUED
+    status: Literal[IngestionJobStatus.QUEUED] = (
+        IngestionJobStatus.QUEUED
+    )
 
     total_documents: int = Field(
         ...,
@@ -321,7 +463,9 @@ class IngestionJobCreatedResponse(BaseModel):
     total_batches: int = Field(
         ...,
         ge=1,
-        description="Number of embedding batches planned for this job.",
+        description=(
+            "Number of embedding batches planned for this job."
+        ),
     )
 
     progress_percent: int = Field(
@@ -340,6 +484,20 @@ class IngestionJobCreatedResponse(BaseModel):
         description="URL for streaming ingestion progress via SSE.",
     )
 
+    @field_validator("status_endpoint", "stream_endpoint")
+    @classmethod
+    def validate_endpoint(
+        cls,
+        value: str,
+    ) -> str:
+        """Require a valid API path for job endpoints."""
+        if not value.startswith("/"):
+            raise ValueError(
+                "Endpoint must be an API path beginning with '/'."
+            )
+
+        return value
+
 
 class IngestionProgressEvent(BaseModel):
     """Compact event emitted through the ingestion SSE stream."""
@@ -353,7 +511,10 @@ class IngestionProgressEvent(BaseModel):
         "error",
     ]
 
-    job_id: str
+    job_id: str = Field(
+        ...,
+        pattern=r"^ingest_[A-Za-z0-9_-]+$",
+    )
 
     status: IngestionJobStatus | None = None
 

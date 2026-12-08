@@ -17,6 +17,7 @@ Security rules:
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 import time
@@ -361,16 +362,24 @@ def emit_event(
     }[level]
 
     try:
+        serialized_metadata = json.dumps(
+            safe_metadata,
+            default=str,
+            separators=(",", ":"),
+        )
+
         log_method(
+            "%s %s",
             normalized_event_name,
-            **safe_metadata,
+            serialized_metadata,
         )
     except Exception:
         # Observability must never break workflow execution.
         logger.exception(
-            "workflow_telemetry_event_failed",
-            event_id=event_id,
-            event_name=normalized_event_name,
+            "workflow_telemetry_event_failed "
+            "event_id=%s event_name=%s",
+            event_id,
+            normalized_event_name,
         )
 
     return event_id

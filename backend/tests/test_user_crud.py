@@ -35,7 +35,7 @@ from app.crud.user_crud import (
 def test_normalize_email():
     assert (
         _normalize_email(
-            "  User@Example.COM "
+            "  [User@Example.COM](mailto:User@Example.COM) "
         )
         == "user@example.com"
     )
@@ -44,7 +44,7 @@ def test_normalize_email():
 def test_normalize_email_removes_whitespace():
     assert (
         _normalize_email(
-            "  thabo@example.com  "
+            "  [thabo@example.com](mailto:thabo@example.com)  "
         )
         == "thabo@example.com"
     )

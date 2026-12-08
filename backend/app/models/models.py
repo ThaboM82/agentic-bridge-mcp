@@ -1,4 +1,4 @@
-"""
+﻿"""
 Core ORM models for AgenticBridge.
 
 This module defines the shared document, chunk, embedding, tenant, user, and
@@ -24,7 +24,7 @@ from sqlalchemy import (
     UniqueConstraint,
     func,
 )
-from sqlalchemy.dialects.postgresql import JSONB
+from app.models.base import JSONB
 from sqlalchemy.dialects.postgresql import UUID as PGUUID
 from sqlalchemy.orm import (
     Mapped,

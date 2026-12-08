@@ -26,23 +26,15 @@ from fastapi.security import (
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
+from app.core.database import get_db
 from app.core.exceptions import (
     AuthenticationError,
     AuthorizationError,
     ValidationError,
 )
-from app.core.security import (
-    decode_access_token,
-)
-from app.db.session import (
-    get_db_session,
-)
-from app.repositories.tenant_repository import (
-    TenantRepository,
-)
-from app.repositories.user_repository import (
-    UserRepository,
-)
+from app.core.security import decode_access_token
+from app.repositories.tenant_repository import TenantRepository
+from app.repositories.user_repository import UserRepository
 
 
 logger = logging.getLogger(
@@ -60,10 +52,9 @@ bearer_scheme = HTTPBearer(
 # Database dependencies
 # ---------------------------------------------------------------------------
 
-
 DatabaseSession = Annotated[
     AsyncSession,
-    Depends(get_db_session),
+    Depends(get_db),
 ]
 
 
@@ -71,9 +62,8 @@ DatabaseSession = Annotated[
 # Pagination
 # ---------------------------------------------------------------------------
 
-
 @dataclass(frozen=True)
-class Pagination:
+class PaginationParams:
     """Normalized pagination parameters for list endpoints."""
 
     skip: int
@@ -106,16 +96,16 @@ async def get_pagination(
             description="Maximum number of records to return.",
         ),
     ] = 25,
-) -> Pagination:
+) -> PaginationParams:
     """Resolve and normalize pagination query parameters."""
-    return Pagination(
+    return PaginationParams(
         skip=skip,
         limit=limit,
     )
 
 
 Pagination = Annotated[
-    Pagination,
+    PaginationParams,
     Depends(get_pagination),
 ]
 
@@ -123,7 +113,6 @@ Pagination = Annotated[
 # ---------------------------------------------------------------------------
 # Authentication
 # ---------------------------------------------------------------------------
-
 
 @dataclass(frozen=True)
 class Principal:
@@ -177,7 +166,7 @@ async def get_bearer_credentials(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Missing bearer token.",
             headers={
-                "WWW-Authenticate": "Bearer"
+                "WWW-Authenticate": "Bearer",
             },
         )
 
@@ -186,7 +175,7 @@ async def get_bearer_credentials(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Empty bearer token.",
             headers={
-                "WWW-Authenticate": "Bearer"
+                "WWW-Authenticate": "Bearer",
             },
         )
 
@@ -203,48 +192,40 @@ async def get_current_principal(
     """Resolve the authenticated user and tenant from a bearer token."""
     try:
         token_payload = decode_access_token(
-            credentials.credentials
+            credentials.credentials,
         )
     except AuthenticationError as exc:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid or expired access token.",
             headers={
-                "WWW-Authenticate": "Bearer"
+                "WWW-Authenticate": "Bearer",
             },
         ) from exc
 
     user_id = token_payload.get(
-        "sub"
+        "sub",
     )
     tenant_id = token_payload.get(
-        "tenant_id"
+        "tenant_id",
     )
 
     if not user_id or not tenant_id:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Access token is missing required identity claims.",
-            headers={
-                "WWW-Authenticate": "Bearer"
-            },
         )
 
-    user = (
-        await UserRepository.get_by_id(
-            db,
-            record_id=user_id,
-            tenant_id=tenant_id,
-        )
+    user = await UserRepository.get_by_id(
+        db,
+        record_id=user_id,
+        tenant_id=tenant_id,
     )
 
     if not user:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Authenticated user not found.",
-            headers={
-                "WWW-Authenticate": "Bearer"
-            },
         )
 
     if not user.is_active:
@@ -253,20 +234,15 @@ async def get_current_principal(
             detail="User account is inactive.",
         )
 
-    tenant = (
-        await TenantRepository.get_by_id(
-            db,
-            record_id=tenant_id,
-        )
+    tenant = await TenantRepository.get_by_id(
+        db,
+        record_id=tenant_id,
     )
 
     if not tenant:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Authenticated tenant not found.",
-            headers={
-                "WWW-Authenticate": "Bearer"
-            },
         )
 
     if not tenant.is_active:
@@ -277,12 +253,12 @@ async def get_current_principal(
 
     token_scopes = token_payload.get(
         "scope",
-        ""
+        "",
     )
 
     if isinstance(
         token_scopes,
-        str
+        str,
     ):
         scopes = tuple(
             scope
@@ -291,15 +267,15 @@ async def get_current_principal(
         )
     else:
         scopes = tuple(
-            token_scopes or []
+            token_scopes or [],
         )
 
     roles = tuple(
         token_payload.get(
             "roles",
-            []
+            [],
         )
-        or []
+        or [],
     )
 
     principal = Principal(
@@ -316,13 +292,13 @@ async def get_current_principal(
         "Authenticated principal resolved.",
         extra={
             "user_id": str(
-                principal.user_id
+                principal.user_id,
             ),
             "tenant_id": str(
-                principal.tenant_id
+                principal.tenant_id,
             ),
             "scopes": sorted(
-                principal.scopes
+                principal.scopes,
             ),
         },
     )
@@ -340,7 +316,6 @@ CurrentPrincipal = Annotated[
 # Authorization
 # ---------------------------------------------------------------------------
 
-
 def require_scoped_access(
     required_scope: str,
 ) -> Callable[
@@ -353,20 +328,20 @@ def require_scoped_access(
         principal: CurrentPrincipal,
     ) -> Principal:
         if not principal.has_scope(
-            required_scope
+            required_scope,
         ):
             logger.warning(
                 "Authorization denied.",
                 extra={
                     "user_id": str(
-                        principal.user_id
+                        principal.user_id,
                     ),
                     "tenant_id": str(
-                        principal.tenant_id
+                        principal.tenant_id,
                     ),
                     "required_scope": required_scope,
                     "granted_scopes": sorted(
-                        principal.scopes
+                        principal.scopes,
                     ),
                 },
             )
@@ -396,22 +371,22 @@ def require_any_scope(
         principal: CurrentPrincipal,
     ) -> Principal:
         if not principal.has_any_scope(
-            required_scopes
+            required_scopes,
         ):
             logger.warning(
                 "Authorization denied.",
                 extra={
                     "user_id": str(
-                        principal.user_id
+                        principal.user_id,
                     ),
                     "tenant_id": str(
-                        principal.tenant_id
+                        principal.tenant_id,
                     ),
                     "required_scopes": list(
-                        required_scopes
+                        required_scopes,
                     ),
                     "granted_scopes": sorted(
-                        principal.scopes
+                        principal.scopes,
                     ),
                 },
             )
@@ -441,22 +416,22 @@ def require_all_scopes(
         principal: CurrentPrincipal,
     ) -> Principal:
         if not principal.has_all_scopes(
-            required_scopes
+            required_scopes,
         ):
             logger.warning(
                 "Authorization denied.",
                 extra={
                     "user_id": str(
-                        principal.user_id
+                        principal.user_id,
                     ),
                     "tenant_id": str(
-                        principal.tenant_id
+                        principal.tenant_id,
                     ),
                     "required_scopes": list(
-                        required_scopes
+                        required_scopes,
                     ),
                     "granted_scopes": sorted(
-                        principal.scopes
+                        principal.scopes,
                     ),
                 },
             )
@@ -478,7 +453,6 @@ def require_all_scopes(
 # Tenant isolation
 # ---------------------------------------------------------------------------
 
-
 def require_tenant_access(
     tenant_id: Any,
     principal: Principal,
@@ -489,13 +463,13 @@ def require_tenant_access(
             "Cross-tenant access denied.",
             extra={
                 "user_id": str(
-                    principal.user_id
+                    principal.user_id,
                 ),
                 "principal_tenant_id": str(
-                    principal.tenant_id
+                    principal.tenant_id,
                 ),
                 "requested_tenant_id": str(
-                    tenant_id
+                    tenant_id,
                 ),
             },
         )
@@ -510,7 +484,6 @@ def require_tenant_access(
 # Request context
 # ---------------------------------------------------------------------------
 
-
 async def get_request_context(
     request: Request,
 ) -> dict[str, Any]:
@@ -519,7 +492,7 @@ async def get_request_context(
         "method": request.method,
         "path": request.url.path,
         "query_params": dict(
-            request.query_params
+            request.query_params,
         ),
         "client_host": (
             request.client.host
@@ -527,10 +500,10 @@ async def get_request_context(
             else None
         ),
         "user_agent": request.headers.get(
-            "user-agent"
+            "user-agent",
         ),
         "request_id": request.headers.get(
-            "x-request-id"
+            "x-request-id",
         ),
     }
 

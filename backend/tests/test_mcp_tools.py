@@ -1,5 +1,5 @@
-﻿"""
-Integration-style tests for AgenticBridge MCP tools.
+﻿"""Integration-style tests for AgenticBridge MCP tools.
+
 
 These tests verify tool registration, authentication, authorization, tenant
 isolation, argument validation, rate limiting, and safe result handling across
@@ -7,35 +7,67 @@ the workflow, document, retrieval, review, CMS, Figma, and WordPress tool
 families.
 """
 
+
 from __future__ import annotations
 
+
 import asyncio
+from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock, patch
 from uuid import uuid4
 
+
 import pytest
 
-from app.mcp_server.auth import MCPPrincipal
-from app.mcp_server.server import mcp
-from app.mcp_server.tools.cms_tools import register_cms_tools
-from app.mcp_server.tools.document_tools import (
+
+from mcp_server.auth import MCPPrincipal
+from mcp_server.server import mcp
+from mcp_server.tools.cms_tools import register_cms_tools
+from mcp_server.tools.document_tools import (
     register_document_tools,
 )
-from app.mcp_server.tools.figma_tools import (
+from mcp_server.tools.figma_tools import (
     register_figma_tools,
 )
-from app.mcp_server.tools.retrieval_tools import (
+from mcp_server.tools.retrieval_tools import (
     register_retrieval_tools,
 )
-from app.mcp_server.tools.review_tools import (
+from mcp_server.tools.review_tools import (
     register_review_tools,
 )
-from app.mcp_server.tools.workflow_tools import (
+from mcp_server.tools.workflow_tools import (
     register_workflow_tools,
 )
-from app.mcp_server.tools.wordpress_tools import (
+from mcp_server.tools.wordpress_tools import (
     register_wordpress_tools,
 )
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+
+def tool_payload(result: Any) -> dict[str, Any]:
+    """Return the dictionary payload from a FastMCP tool result."""
+    data = getattr(result, "data", None)
+
+    if isinstance(data, dict):
+        return data
+
+    structured_content = getattr(
+        result,
+        "structured_content",
+        None,
+    )
+
+    if isinstance(structured_content, dict):
+        return structured_content
+
+    raise AssertionError(
+        "MCP tool result did not contain a dictionary payload."
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -103,34 +135,10 @@ def mock_workflow_service():
 
 
 @pytest.fixture
-def mock_document_service():
-    """Patch DocumentService used by document MCP tools."""
-    with patch(
-        "app.services.document_service.DocumentService"
-    ) as mock_service_class:
-        mock_service = AsyncMock()
-        mock_service_class.return_value = mock_service
-
-        yield mock_service
-
-
-@pytest.fixture
 def mock_retrieval_service():
     """Patch RetrievalService used by retrieval MCP tools."""
     with patch(
         "app.services.retrieval_service.RetrievalService"
-    ) as mock_service_class:
-        mock_service = AsyncMock()
-        mock_service_class.return_value = mock_service
-
-        yield mock_service
-
-
-@pytest.fixture
-def mock_cms_service():
-    """Patch CMSService used by CMS MCP tools."""
-    with patch(
-        "app.services.cms_service.CMSService"
     ) as mock_service_class:
         mock_service = AsyncMock()
         mock_service_class.return_value = mock_service
@@ -258,26 +266,38 @@ async def test_start_generation_workflow_rejects_empty_brief(
 
 async def test_start_generation_workflow_returns_safe_result(
     principal,
-    mock_workflow_service,
 ):
     execution_id = f"wf_{uuid4()}"
 
-    mock_workflow_service.start_workflow.return_value = {
-        "execution_id": execution_id,
-        "status": "queued",
-        "current_step": "intake",
-    }
-
-    result = await mcp.call_tool(
-        "start_generation_workflow",
-        {
-            "brief_text": "Build a dashboard",
-            "principal": principal,
-        },
+    fake_workflow_result = SimpleNamespace(
+        to_dict=lambda: {
+            "execution_id": execution_id,
+            "status": "queued",
+            "current_step": "intake",
+        }
     )
 
-    assert result["execution_id"] == execution_id
-    assert result["status"] == "queued"
+    mocked_run = AsyncMock(return_value=fake_workflow_result)
+
+    with patch(
+        "mcp_server.tools.workflow_tools.get_workflow_runner",
+        return_value=SimpleNamespace(run=mocked_run),
+    ), patch(
+        "app.graph.runner.WorkflowRunner.run",
+        new=mocked_run,
+    ):
+        result = await mcp.call_tool(
+            "start_generation_workflow",
+            {
+                "brief_text": "Build a dashboard",
+                "principal": principal,
+            },
+        )
+
+    payload = tool_payload(result)
+
+    assert payload["execution_id"] == execution_id
+    assert payload["status"] == "queued"
 
 
 async def test_get_workflow_status_enforces_tenant_isolation(
@@ -365,7 +385,7 @@ async def test_get_document_summary_requires_authentication():
         await mcp.call_tool(
             "get_document_summary",
             {
-                "document_id": f"doc_{uuid4()}",
+                "document_id": str(uuid4()),
             },
         )
 
@@ -373,42 +393,55 @@ async def test_get_document_summary_requires_authentication():
 async def test_get_document_summary_rejects_invalid_id(
     principal,
 ):
-    with pytest.raises(Exception):
-        await mcp.call_tool(
-            "get_document_summary",
-            {
-                "document_id": "",
-                "principal": principal,
-            },
-        )
+    with patch(
+        "mcp_server.tools.document_tools.get_authenticated_principal",
+        new=AsyncMock(return_value=principal),
+    ):
+        with pytest.raises(Exception):
+            await mcp.call_tool(
+                "get_document_summary",
+                {
+                    "document_id": "",
+                },
+            )
 
 
 async def test_get_document_summary_returns_safe_metadata(
     principal,
-    mock_document_service,
 ):
-    document_id = f"doc_{uuid4()}"
+    document_id = str(uuid4())
 
-    mock_document_service.get_document_summary.return_value = {
-        "document_id": document_id,
-        "title": "Product brief",
-        "status": "processed",
-        "citation_count": 3,
-    }
-
-    result = await mcp.call_tool(
-        "get_document_summary",
-        {
-            "document_id": document_id,
-            "principal": principal,
-        },
+    fake_service = SimpleNamespace(
+        get_document_summary=AsyncMock(
+            return_value=SimpleNamespace(
+                document_id=document_id,
+                title="Product brief",
+                status="processed",
+                citation_count=3,
+            )
+        )
     )
 
-    assert result["document_id"] == document_id
-    assert result["status"] == "processed"
-    assert "content" not in result
-    assert "signed_url" not in result
-    assert "storage_url" not in result
+    with patch(
+        "mcp_server.tools.document_tools.get_authenticated_principal",
+        new=AsyncMock(return_value=principal),
+    ), patch(
+        "mcp_server.tools.document_tools.get_workflow_service",
+        return_value=fake_service,
+    ):
+        result = await mcp.call_tool(
+            "get_document_summary",
+            {
+                "document_id": document_id,
+            },
+        )
+
+    payload = tool_payload(result)
+
+    assert payload["document_id"] == document_id
+    assert "content" not in payload
+    assert "signed_url" not in payload
+    assert "storage_url" not in payload
 
 
 # ---------------------------------------------------------------------------
@@ -429,14 +462,17 @@ async def test_search_design_knowledge_requires_authentication():
 async def test_search_design_knowledge_rejects_empty_query(
     principal,
 ):
-    with pytest.raises(Exception):
-        await mcp.call_tool(
-            "search_design_knowledge",
-            {
-                "query": "",
-                "principal": principal,
-            },
-        )
+    with patch(
+        "mcp_server.tools.retrieval_tools.get_authenticated_principal",
+        new=AsyncMock(return_value=principal),
+    ):
+        with pytest.raises(Exception):
+            await mcp.call_tool(
+                "search_design_knowledge",
+                {
+                    "query": "",
+                },
+            )
 
 
 async def test_search_design_knowledge_returns_sanitized_results(
@@ -454,32 +490,40 @@ async def test_search_design_knowledge_returns_sanitized_results(
         "query": "dashboard layout",
     }
 
-    result = await mcp.call_tool(
-        "search_design_knowledge",
-        {
-            "query": "dashboard layout",
-            "principal": principal,
-        },
-    )
+    with patch(
+        "mcp_server.tools.retrieval_tools.get_authenticated_principal",
+        new=AsyncMock(return_value=principal),
+    ):
+        result = await mcp.call_tool(
+            "search_design_knowledge",
+            {
+                "query": "dashboard layout",
+            },
+        )
 
-    assert result["query"] == "dashboard layout"
-    assert result["results"][0]["title"] == "Dashboard layout"
-    assert "embedding" not in result
-    assert "vector" not in result
+    payload = tool_payload(result)
+
+    assert payload["query"] == "dashboard layout"
+    assert payload["results"][0]["title"] == "Dashboard layout"
+    assert "embedding" not in payload
+    assert "vector" not in payload
 
 
 async def test_search_domain_knowledge_rejects_invalid_limit(
     principal,
 ):
-    with pytest.raises(Exception):
-        await mcp.call_tool(
-            "search_domain_knowledge",
-            {
-                "query": "authentication",
-                "limit": 10_000,
-                "principal": principal,
-            },
-        )
+    with patch(
+        "mcp_server.tools.retrieval_tools.get_authenticated_principal",
+        new=AsyncMock(return_value=principal),
+    ):
+        with pytest.raises(Exception):
+            await mcp.call_tool(
+                "search_domain_knowledge",
+                {
+                    "query": "authentication",
+                    "limit": 10_000,
+                },
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -490,67 +534,87 @@ async def test_search_domain_knowledge_rejects_invalid_limit(
 async def test_create_cms_draft_requires_write_scope(
     readonly_principal,
 ):
-    with pytest.raises(Exception):
-        await mcp.call_tool(
-            "create_cms_draft",
-            {
-                "title": "Draft title",
-                "content": "Draft content",
-                "principal": readonly_principal,
-            },
-        )
+    with patch(
+        "mcp_server.tools.cms_tools.get_authenticated_principal",
+        new=AsyncMock(return_value=readonly_principal),
+    ):
+        with pytest.raises(Exception):
+            await mcp.call_tool(
+                "create_cms_draft",
+                {
+                    "title": "Draft title",
+                    "content": "Draft content",
+                },
+            )
 
 
 async def test_create_cms_draft_rejects_empty_title(
     principal,
 ):
-    with pytest.raises(Exception):
-        await mcp.call_tool(
-            "create_cms_draft",
-            {
-                "title": "",
-                "content": "Draft content",
-                "principal": principal,
-            },
-        )
+    with patch(
+        "mcp_server.tools.cms_tools.get_authenticated_principal",
+        new=AsyncMock(return_value=principal),
+    ):
+        with pytest.raises(Exception):
+            await mcp.call_tool(
+                "create_cms_draft",
+                {
+                    "title": "",
+                    "content": "Draft content",
+                },
+            )
 
 
 async def test_create_cms_draft_returns_safe_result(
     principal,
-    mock_cms_service,
 ):
-    content_id = f"cms_{uuid4()}"
+    content_id = str(uuid4())
 
-    mock_cms_service.create_draft.return_value = {
-        "content_id": content_id,
-        "title": "Draft title",
-        "status": "draft",
-    }
-
-    result = await mcp.call_tool(
-        "create_cms_draft",
-        {
-            "title": "Draft title",
-            "content": "Draft content",
-            "principal": principal,
-        },
+    fake_service = SimpleNamespace(
+        create_draft=AsyncMock(
+            return_value=SimpleNamespace(
+                content_id=content_id,
+                title="Draft title",
+                status="draft",
+            )
+        )
     )
 
-    assert result["content_id"] == content_id
-    assert result["status"] == "draft"
+    with patch(
+        "mcp_server.tools.cms_tools.get_authenticated_principal",
+        new=AsyncMock(return_value=principal),
+    ), patch(
+        "mcp_server.tools.cms_tools.get_cms_service",
+        return_value=fake_service,
+    ):
+        result = await mcp.call_tool(
+            "create_cms_draft",
+            {
+                "title": "Draft title",
+                "content": "Draft content",
+            },
+        )
+
+    payload = tool_payload(result)
+
+    assert payload["content_id"] == content_id
+    assert payload["status"] == "draft"
 
 
 async def test_request_cms_publication_requires_publish_scope(
     readonly_principal,
 ):
-    with pytest.raises(Exception):
-        await mcp.call_tool(
-            "request_cms_publication",
-            {
-                "content_id": f"cms_{uuid4()}",
-                "principal": readonly_principal,
-            },
-        )
+    with patch(
+        "mcp_server.tools.cms_tools.get_authenticated_principal",
+        new=AsyncMock(return_value=readonly_principal),
+    ):
+        with pytest.raises(Exception):
+            await mcp.call_tool(
+                "request_cms_publication",
+                {
+                    "content_id": str(uuid4()),
+                },
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -578,30 +642,38 @@ async def test_get_figma_design_context_requires_read_scope(
         "truncated": False,
     }
 
-    result = await mcp.call_tool(
-        "get_figma_design_context",
-        {
-            "figma_file_key": "figma-file-key",
-            "principal": principal,
-        },
-    )
+    with patch(
+        "mcp_server.tools.figma_tools.get_authenticated_principal",
+        new=AsyncMock(return_value=principal),
+    ):
+        result = await mcp.call_tool(
+            "get_figma_design_context",
+            {
+                "figma_file_key": "figma-file-key",
+            },
+        )
 
-    assert result["figma_file_key"] == "figma-file-key"
-    assert result["items"] == []
+    payload = tool_payload(result)
+
+    assert payload["figma_file_key"] == "figma-file-key"
+    assert payload["items"] == []
 
 
 async def test_get_figma_frame_summary_rejects_empty_node_id(
     principal,
 ):
-    with pytest.raises(Exception):
-        await mcp.call_tool(
-            "get_figma_frame_summary",
-            {
-                "figma_file_key": "figma-file-key",
-                "figma_node_id": "",
-                "principal": principal,
-            },
-        )
+    with patch(
+        "mcp_server.tools.figma_tools.get_authenticated_principal",
+        new=AsyncMock(return_value=principal),
+    ):
+        with pytest.raises(Exception):
+            await mcp.call_tool(
+                "get_figma_frame_summary",
+                {
+                    "figma_file_key": "figma-file-key",
+                    "figma_node_id": "",
+                },
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -622,28 +694,34 @@ async def test_search_wordpress_content_requires_authentication():
 async def test_search_wordpress_content_rejects_empty_query(
     principal,
 ):
-    with pytest.raises(Exception):
-        await mcp.call_tool(
-            "search_wordpress_content",
-            {
-                "query": "",
-                "principal": principal,
-            },
-        )
+    with patch(
+        "mcp_server.tools.wordpress_tools.get_authenticated_principal",
+        new=AsyncMock(return_value=principal),
+    ):
+        with pytest.raises(Exception):
+            await mcp.call_tool(
+                "search_wordpress_content",
+                {
+                    "query": "",
+                },
+            )
 
 
 async def test_create_wordpress_draft_requires_write_scope(
     readonly_principal,
 ):
-    with pytest.raises(Exception):
-        await mcp.call_tool(
-            "create_wordpress_draft",
-            {
-                "title": "Release notes",
-                "content": "Initial draft",
-                "principal": readonly_principal,
-            },
-        )
+    with patch(
+        "mcp_server.tools.wordpress_tools.get_authenticated_principal",
+        new=AsyncMock(return_value=readonly_principal),
+    ):
+        with pytest.raises(Exception):
+            await mcp.call_tool(
+                "create_wordpress_draft",
+                {
+                    "title": "Release notes",
+                    "content": "Initial draft",
+                },
+            )
 
 
 async def test_create_wordpress_draft_returns_safe_result(
@@ -658,35 +736,41 @@ async def test_create_wordpress_draft_returns_safe_result(
         "status": "draft",
     }
 
-    result = await mcp.call_tool(
-        "create_wordpress_draft",
-        {
-            "title": "Release notes",
-            "content": "Initial draft",
-            "principal": principal,
-        },
-    )
+    with patch(
+        "mcp_server.tools.wordpress_tools.get_authenticated_principal",
+        new=AsyncMock(return_value=principal),
+    ):
+        result = await mcp.call_tool(
+            "create_wordpress_draft",
+            {
+                "title": "Release notes",
+                "content": "Initial draft",
+            },
+        )
+
+    payload = tool_payload(result)
 
     assert (
-        result["wordpress_content_id"]
+        payload["wordpress_content_id"]
         == wordpress_content_id
     )
-    assert result["status"] == "draft"
+    assert payload["status"] == "draft"
 
 
 async def test_request_wordpress_publication_requires_publish_scope(
     readonly_principal,
 ):
-    with pytest.raises(Exception):
-        await mcp.call_tool(
-            "request_wordpress_publication",
-            {
-                "wordpress_content_id": (
-                    f"wp_{uuid4()}"
-                ),
-                "principal": readonly_principal,
-            },
-        )
+    with patch(
+        "mcp_server.tools.wordpress_tools.get_authenticated_principal",
+        new=AsyncMock(return_value=readonly_principal),
+    ):
+        with pytest.raises(Exception):
+            await mcp.call_tool(
+                "request_wordpress_publication",
+                {
+                    "wordpress_content_id": f"wp_{uuid4()}",
+                },
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -763,12 +847,7 @@ async def test_start_generation_workflow_is_rate_limited(
         "status": "queued",
     }
 
-    from app.mcp_server.rate_limit import (
-        MCPRateLimiter,
-        rate_limiter,
-    )
-
-    original_limiter = rate_limiter
+    from mcp_server.rate_limit import MCPRateLimiter
 
     test_limiter = MCPRateLimiter(
         default_requests_per_minute=100,
@@ -798,14 +877,10 @@ async def test_start_generation_workflow_is_rate_limited(
             await mcp.call_tool(
                 "start_generation_workflow",
                 {
-                    "brief_text": (
-                        "Build dashboard two"
-                    ),
+                    "brief_text": "Build dashboard two",
                     "principal": principal,
                 },
             )
-
-    rate_limiter = original_limiter
 
 
 # ---------------------------------------------------------------------------

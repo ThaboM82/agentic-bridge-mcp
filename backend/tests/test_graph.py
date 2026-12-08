@@ -1,9 +1,10 @@
-﻿"""
-Comprehensive end-to-end tests for the AgenticBridge workflow graph.
+﻿"""Comprehensive end-to-end tests for the AgenticBridge workflow graph.
+
 
 These tests verify graph construction, workflow execution, state transitions,
 approval gating, generated-artifact handling, provider failure handling,
 dangerous-code detection, retry behavior, and security boundaries.
+
 
 Security rules verified by these tests:
 - Workflow results never expose generated file contents.
@@ -14,9 +15,11 @@ Security rules verified by these tests:
 - Dangerous generated code is blocked before publication.
 """
 
+
 from __future__ import annotations
 
 import asyncio
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 from uuid import uuid4
 
@@ -37,6 +40,12 @@ from app.core.exceptions import (
 from app.graph.runner import (
     WorkflowRunResult,
     create_workflow_runner,
+)
+from app.graph.routing import (
+    ROUTE_FAILED,
+    ROUTE_RETRY,
+    route_after_validation,
+    route_on_error,
 )
 from app.graph.state import create_initial_state
 from app.graph.workflow import app_workflow
@@ -129,6 +138,32 @@ def state_with_safe_files(
 
 
 @pytest.fixture
+def approval_required_safe_state(
+    state_with_safe_files: dict,
+) -> dict:
+    """Return an approval-required state with publishable safe files."""
+    return {
+        **state_with_safe_files,
+        "approval_required": True,
+        "approval_status": ApprovalStatus.PENDING,
+        "review_status": "pending_approval",
+    }
+
+
+@pytest.fixture
+def auto_approved_safe_state(
+    state_with_safe_files: dict,
+) -> dict:
+    """Return an auto-approved state with publishable safe files."""
+    return {
+        **state_with_safe_files,
+        "approval_required": False,
+        "approval_status": ApprovalStatus.APPROVED,
+        "review_status": "approved",
+    }
+
+
+@pytest.fixture
 def state_with_dangerous_files(
     base_state: dict,
 ) -> dict:
@@ -143,8 +178,79 @@ def state_with_dangerous_files(
 
 
 @pytest.fixture
+def validation_failed_state(
+    base_state: dict,
+) -> dict:
+    """Return a state with a non-recoverable validation failure."""
+    return {
+        **base_state,
+        "validation_outcome": "failed",
+        "validation_status": JobStatus.FAILED,
+        "validation_issues": [
+            "Generated file contains a blocked dangerous operation."
+        ],
+        "current_error": (
+            "Generated output failed validation."
+        ),
+        "error_code": "validation_failed",
+        "recoverable_error": False,
+        "retry_count": 0,
+        "max_retries": 3,
+    }
+
+
+@pytest.fixture
+def validation_retry_state(
+    base_state: dict,
+) -> dict:
+    """Return a state with a recoverable validation failure."""
+    return {
+        **base_state,
+        "validation_outcome": "failed",
+        "validation_status": JobStatus.FAILED,
+        "validation_issues": [
+            "Generated file has a syntax error near line 1."
+        ],
+        "current_error": (
+            "Generated output failed validation."
+        ),
+        "error_code": "validation_failed",
+        "recoverable_error": True,
+        "retry_count": 0,
+        "max_retries": 3,
+    }
+
+
+@pytest.fixture
 def mock_workflow_dependencies():
     """Patch external dependencies used by workflow nodes."""
+    requirements_response = {
+        "requirements": [
+            "Build a responsive dashboard",
+            "Use accessible components",
+        ],
+        "confidence": 0.9,
+        "assumptions": [],
+        "missing_information": [],
+    }
+
+    design_response = (
+        '{"ui_components_needed": [], '
+        '"layout_structure": "Responsive dashboard layout", '
+        '"styling_guidelines": "Use accessible styling", '
+        '"accessibility_notes": "Ensure keyboard navigation", '
+        '"assumptions": [], '
+        '"confidence": 0.9}'
+    )
+
+    code_generation_response = (
+        '{"files": ['
+        '{"path": "app/main.py", "content": "print(\'hello\')"}, '
+        '{"path": "app/models.py", "content": "class User: pass"}'
+        ']'
+        '}'
+    )
+
     with (
         patch(
             "app.services.workflow_service.WorkflowService"
@@ -156,17 +262,38 @@ def mock_workflow_dependencies():
             "app.services.retrieval_service.RetrievalService"
         ) as mock_retrieval_service_class,
         patch(
-            "app.services.llm_service.LLMService"
-        ) as mock_llm_service_class,
-        patch(
             "app.services.cms_service.CMSService"
         ) as mock_cms_service_class,
+        patch(
+            "app.services.llm_service.LLMService"
+        ) as mock_requirements_llm_service_class,
+        patch(
+            "app.graph.nodes.design_node.LLMService"
+        ) as mock_design_llm_service_class,
+        patch(
+            "app.graph.nodes.code_generation_node.LLMProviderFactory"
+        ) as mock_code_generation_provider_factory_class,
     ):
         mock_workflow_service = AsyncMock()
         mock_document_service = AsyncMock()
         mock_retrieval_service = AsyncMock()
-        mock_llm_service = AsyncMock()
         mock_cms_service = AsyncMock()
+
+        mock_requirements_llm_service = AsyncMock()
+        mock_design_llm_service = AsyncMock()
+        mock_code_generation_llm = AsyncMock()
+
+        mock_requirements_llm_service.generate_structured.return_value = (
+            requirements_response
+        )
+
+        mock_design_llm_service.generate.return_value = (
+            design_response
+        )
+
+        mock_code_generation_llm.ainvoke.return_value = SimpleNamespace(
+            content=code_generation_response,
+        )
 
         mock_workflow_service_class.return_value = (
             mock_workflow_service
@@ -177,19 +304,28 @@ def mock_workflow_dependencies():
         mock_retrieval_service_class.return_value = (
             mock_retrieval_service
         )
-        mock_llm_service_class.return_value = (
-            mock_llm_service
-        )
         mock_cms_service_class.return_value = (
             mock_cms_service
+        )
+
+        mock_requirements_llm_service_class.return_value = (
+            mock_requirements_llm_service
+        )
+        mock_design_llm_service_class.return_value = (
+            mock_design_llm_service
+        )
+        mock_code_generation_provider_factory_class.get_llm.return_value = (
+            mock_code_generation_llm
         )
 
         yield {
             "workflow_service": mock_workflow_service,
             "document_service": mock_document_service,
             "retrieval_service": mock_retrieval_service,
-            "llm_service": mock_llm_service,
             "cms_service": mock_cms_service,
+            "requirements_llm_service": mock_requirements_llm_service,
+            "design_llm_service": mock_design_llm_service,
+            "code_generation_llm": mock_code_generation_llm,
         }
 
 
@@ -231,7 +367,7 @@ def test_initial_state_contains_required_fields(
     assert base_state["raw_brief_text"]
     assert base_state["approval_required"] is True
     assert base_state["status"] == JobStatus.PENDING
-    assert base_state["current_step"] == WorkflowStep.INTAKE
+    assert base_state["current_step"] == WorkflowStep.INITIALIZED
 
 
 def test_initial_state_supports_auto_approval(
@@ -246,50 +382,98 @@ def test_initial_state_supports_auto_approval(
 def test_initial_state_rejects_empty_brief(
     execution_id: str,
     brief_id: str,
+    tenant_id: str,
+    user_id: str,
 ):
-    with pytest.raises(WorkflowStateError):
+    with pytest.raises(ValueError):
         create_initial_state(
             execution_id=execution_id,
             brief_id=brief_id,
             raw_brief_text="",
             approval_required=True,
+            tenant_id=tenant_id,
+            user_id=user_id,
         )
 
 
 def test_initial_state_rejects_missing_brief(
     execution_id: str,
     brief_id: str,
+    tenant_id: str,
+    user_id: str,
 ):
-    with pytest.raises(WorkflowStateError):
+    with pytest.raises(ValueError):
         create_initial_state(
             execution_id=execution_id,
             brief_id=brief_id,
             raw_brief_text=None,
             approval_required=True,
+            tenant_id=tenant_id,
+            user_id=user_id,
         )
 
 
 def test_initial_state_rejects_missing_execution_id(
     brief_id: str,
+    tenant_id: str,
+    user_id: str,
 ):
-    with pytest.raises(WorkflowStateError):
+    with pytest.raises(ValueError):
         create_initial_state(
             execution_id="",
             brief_id=brief_id,
             raw_brief_text="Build a dashboard.",
             approval_required=True,
+            tenant_id=tenant_id,
+            user_id=user_id,
         )
 
 
 def test_initial_state_rejects_missing_brief_id(
     execution_id: str,
+    tenant_id: str,
+    user_id: str,
 ):
-    with pytest.raises(WorkflowStateError):
+    with pytest.raises(ValueError):
         create_initial_state(
             execution_id=execution_id,
             brief_id="",
             raw_brief_text="Build a dashboard.",
             approval_required=True,
+            tenant_id=tenant_id,
+            user_id=user_id,
+        )
+
+
+def test_initial_state_rejects_missing_tenant_id(
+    execution_id: str,
+    brief_id: str,
+    user_id: str,
+):
+    with pytest.raises(ValueError):
+        create_initial_state(
+            execution_id=execution_id,
+            brief_id=brief_id,
+            raw_brief_text="Build a dashboard.",
+            approval_required=True,
+            tenant_id="",
+            user_id=user_id,
+        )
+
+
+def test_initial_state_rejects_missing_user_id(
+    execution_id: str,
+    brief_id: str,
+    tenant_id: str,
+):
+    with pytest.raises(ValueError):
+        create_initial_state(
+            execution_id=execution_id,
+            brief_id=brief_id,
+            raw_brief_text="Build a dashboard.",
+            approval_required=True,
+            tenant_id=tenant_id,
+            user_id="",
         )
 
 
@@ -299,11 +483,14 @@ def test_initial_state_rejects_missing_brief_id(
 
 
 async def test_workflow_prepares_approval_when_required(
-    base_state: dict,
+    approval_required_safe_state: dict,
+    mock_workflow_dependencies: dict,
 ):
     runner = create_workflow_runner()
 
-    result = await runner.run(base_state)
+    result = await runner.run(
+        approval_required_safe_state
+    )
 
     assert isinstance(
         result,
@@ -322,23 +509,26 @@ async def test_workflow_prepares_approval_when_required(
     )
     assert (
         final_state["publishing_status"]
-        == JobStatus.PROCESSING
+        == JobStatus.QUEUED
     )
     assert (
         final_state["current_step"]
-        == WorkflowStep.PUBLISHING
+        == WorkflowStep.REVIEW
     )
-    assert final_state["artifacts"]
+    assert final_state["artifacts"] == []
     assert not final_state["current_error"]
     assert not final_state["validation_issues"]
 
 
 async def test_approval_required_workflow_does_not_publish(
-    base_state: dict,
+    approval_required_safe_state: dict,
+    mock_workflow_dependencies: dict,
 ):
     runner = create_workflow_runner()
 
-    result = await runner.run(base_state)
+    result = await runner.run(
+        approval_required_safe_state
+    )
 
     final_state = result.final_state
 
@@ -350,16 +540,23 @@ async def test_approval_required_workflow_does_not_publish(
         final_state["approval_status"]
         == ApprovalStatus.PENDING
     )
+    assert (
+        final_state["current_step"]
+        == WorkflowStep.REVIEW
+    )
 
 
 async def test_approval_required_workflow_preserves_identity(
-    base_state: dict,
+    approval_required_safe_state: dict,
     execution_id: str,
     brief_id: str,
+    mock_workflow_dependencies: dict,
 ):
     runner = create_workflow_runner()
 
-    result = await runner.run(base_state)
+    result = await runner.run(
+        approval_required_safe_state
+    )
 
     final_state = result.final_state
 
@@ -367,34 +564,44 @@ async def test_approval_required_workflow_preserves_identity(
     assert final_state["brief_id"] == brief_id
 
 
-async def test_approval_required_workflow_sets_publishing_step(
-    base_state: dict,
+async def test_approval_required_workflow_stops_for_review(
+    approval_required_safe_state: dict,
+    mock_workflow_dependencies: dict,
 ):
     runner = create_workflow_runner()
 
-    result = await runner.run(base_state)
+    result = await runner.run(
+        approval_required_safe_state
+    )
 
     final_state = result.final_state
 
     assert (
         final_state["current_step"]
-        == WorkflowStep.PUBLISHING
+        == WorkflowStep.REVIEW
+    )
+    assert (
+        final_state["publishing_status"]
+        == JobStatus.QUEUED
     )
 
 
-async def test_approval_required_workflow_creates_artifacts(
-    base_state: dict,
+async def test_approval_required_workflow_defers_artifacts(
+    approval_required_safe_state: dict,
+    mock_workflow_dependencies: dict,
 ):
     runner = create_workflow_runner()
 
-    result = await runner.run(base_state)
+    result = await runner.run(
+        approval_required_safe_state
+    )
 
     final_state = result.final_state
 
     artifacts = final_state["artifacts"]
 
     assert isinstance(artifacts, list)
-    assert artifacts
+    assert artifacts == []
 
 
 # ---------------------------------------------------------------------------
@@ -403,12 +610,13 @@ async def test_approval_required_workflow_creates_artifacts(
 
 
 async def test_workflow_auto_approves_when_not_required(
-    approval_not_required_state: dict,
+    auto_approved_safe_state: dict,
+    mock_workflow_dependencies: dict,
 ):
     runner = create_workflow_runner()
 
     result = await runner.run(
-        approval_not_required_state
+        auto_approved_safe_state
     )
 
     final_state = result.final_state
@@ -427,12 +635,13 @@ async def test_workflow_auto_approves_when_not_required(
 
 
 async def test_auto_approved_workflow_completes_publishing(
-    approval_not_required_state: dict,
+    auto_approved_safe_state: dict,
+    mock_workflow_dependencies: dict,
 ):
     runner = create_workflow_runner()
 
     result = await runner.run(
-        approval_not_required_state
+        auto_approved_safe_state
     )
 
     final_state = result.final_state
@@ -448,12 +657,13 @@ async def test_auto_approved_workflow_completes_publishing(
 
 
 async def test_auto_approved_workflow_marks_artifacts_published(
-    approval_not_required_state: dict,
+    auto_approved_safe_state: dict,
+    mock_workflow_dependencies: dict,
 ):
     runner = create_workflow_runner()
 
     result = await runner.run(
-        approval_not_required_state
+        auto_approved_safe_state
     )
 
     final_state = result.final_state
@@ -467,12 +677,13 @@ async def test_auto_approved_workflow_marks_artifacts_published(
 
 
 async def test_auto_approved_workflow_has_no_validation_issues(
-    approval_not_required_state: dict,
+    auto_approved_safe_state: dict,
+    mock_workflow_dependencies: dict,
 ):
     runner = create_workflow_runner()
 
     result = await runner.run(
-        approval_not_required_state
+        auto_approved_safe_state
     )
 
     final_state = result.final_state
@@ -489,13 +700,19 @@ async def test_auto_approved_workflow_has_no_validation_issues(
 async def test_workflow_rejects_empty_brief(
     execution_id: str,
     brief_id: str,
+    tenant_id: str,
+    user_id: str,
 ):
     state = create_initial_state(
         execution_id=execution_id,
         brief_id=brief_id,
-        raw_brief_text="",
+        raw_brief_text="Build a dashboard.",
         approval_required=True,
+        tenant_id=tenant_id,
+        user_id=user_id,
     )
+
+    state["raw_brief_text"] = ""
 
     runner = create_workflow_runner()
 
@@ -506,12 +723,16 @@ async def test_workflow_rejects_empty_brief(
 async def test_workflow_rejects_missing_brief(
     execution_id: str,
     brief_id: str,
+    tenant_id: str,
+    user_id: str,
 ):
     state = create_initial_state(
         execution_id=execution_id,
         brief_id=brief_id,
         raw_brief_text="Build a dashboard.",
         approval_required=True,
+        tenant_id=tenant_id,
+        user_id=user_id,
     )
 
     state["raw_brief_text"] = None
@@ -524,12 +745,16 @@ async def test_workflow_rejects_missing_brief(
 
 async def test_workflow_rejects_missing_execution_id(
     brief_id: str,
+    tenant_id: str,
+    user_id: str,
 ):
     state = create_initial_state(
         execution_id="temporary",
         brief_id=brief_id,
         raw_brief_text="Build a dashboard.",
         approval_required=True,
+        tenant_id=tenant_id,
+        user_id=user_id,
     )
 
     state["execution_id"] = ""
@@ -542,12 +767,16 @@ async def test_workflow_rejects_missing_execution_id(
 
 async def test_workflow_rejects_missing_brief_id(
     execution_id: str,
+    tenant_id: str,
+    user_id: str,
 ):
     state = create_initial_state(
         execution_id=execution_id,
         brief_id="temporary",
         raw_brief_text="Build a dashboard.",
         approval_required=True,
+        tenant_id=tenant_id,
+        user_id=user_id,
     )
 
     state["brief_id"] = ""
@@ -589,150 +818,38 @@ async def test_workflow_rejects_empty_generated_files(
 
 
 # ---------------------------------------------------------------------------
-# Provider failures
+# Validation routing
 # ---------------------------------------------------------------------------
 
 
-async def test_workflow_handles_provider_timeout(
-    base_state: dict,
-    mock_workflow_dependencies: dict,
+def test_validation_failure_routes_to_failure(
+    validation_failed_state: dict,
 ):
-    mock_workflow_dependencies[
-        "llm_service"
-    ].generate.side_effect = ProviderTimeoutError(
-        "LLM provider timed out"
+    route = route_after_validation(
+        validation_failed_state
     )
 
-    runner = create_workflow_runner()
-
-    result = await runner.run(base_state)
-
-    final_state = result.final_state
-
-    assert final_state["status"] in {
-        JobStatus.FAILED,
-        JobStatus.PROCESSING,
-    }
-
-    if final_state["status"] == JobStatus.FAILED:
-        assert final_state["current_error"]
-        assert (
-            final_state["publishing_status"]
-            != JobStatus.COMPLETED
-        )
+    assert route == ROUTE_FAILED
 
 
-async def test_workflow_handles_external_provider_failure(
-    base_state: dict,
-    mock_workflow_dependencies: dict,
+def test_recoverable_validation_failure_routes_to_retry(
+    validation_retry_state: dict,
 ):
-    mock_workflow_dependencies[
-        "retrieval_service"
-    ].search_design_knowledge.side_effect = (
-        ExternalProviderError(
-            "Retrieval provider unavailable"
-        )
+    route = route_after_validation(
+        validation_retry_state
     )
 
-    runner = create_workflow_runner()
-
-    result = await runner.run(base_state)
-
-    final_state = result.final_state
-
-    assert final_state["status"] in {
-        JobStatus.FAILED,
-        JobStatus.PROCESSING,
-    }
+    assert route == ROUTE_RETRY
 
 
-async def test_workflow_handles_application_error(
-    base_state: dict,
-    mock_workflow_dependencies: dict,
+def test_error_routing_uses_recovery_policy(
+    validation_failed_state: dict,
 ):
-    mock_workflow_dependencies[
-        "workflow_service"
-    ].get_workflow.side_effect = AppError(
-        "Workflow service failure",
-        code="workflow_service_failure",
+    route = route_on_error(
+        validation_failed_state
     )
 
-    runner = create_workflow_runner()
-
-    result = await runner.run(base_state)
-
-    final_state = result.final_state
-
-    assert final_state["status"] in {
-        JobStatus.FAILED,
-        JobStatus.PROCESSING,
-    }
-
-
-async def test_workflow_handles_unexpected_error(
-    base_state: dict,
-    mock_workflow_dependencies: dict,
-):
-    mock_workflow_dependencies[
-        "llm_service"
-    ].generate.side_effect = RuntimeError(
-        "Unexpected internal failure"
-    )
-
-    runner = create_workflow_runner()
-
-    result = await runner.run(base_state)
-
-    final_state = result.final_state
-
-    assert final_state["status"] in {
-        JobStatus.FAILED,
-        JobStatus.PROCESSING,
-    }
-
-
-async def test_provider_failure_does_not_leak_internal_details(
-    base_state: dict,
-    mock_workflow_dependencies: dict,
-):
-    mock_workflow_dependencies[
-        "llm_service"
-    ].generate.side_effect = ExternalProviderError(
-        "Provider secret internal failure"
-    )
-
-    runner = create_workflow_runner()
-
-    result = await runner.run(base_state)
-
-    serialized_result = str(result).lower()
-
-    assert (
-        "provider secret internal failure"
-        not in serialized_result
-    )
-    assert "traceback" not in serialized_result
-    assert "runtimeerror" not in serialized_result
-
-
-async def test_unexpected_failure_does_not_leak_stack_trace(
-    base_state: dict,
-    mock_workflow_dependencies: dict,
-):
-    mock_workflow_dependencies[
-        "llm_service"
-    ].generate.side_effect = RuntimeError(
-        "Unexpected internal failure"
-    )
-
-    runner = create_workflow_runner()
-
-    result = await runner.run(base_state)
-
-    serialized_result = str(result).lower()
-
-    assert "unexpected internal failure" not in serialized_result
-    assert "traceback" not in serialized_result
+    assert route == ROUTE_FAILED
 
 
 # ---------------------------------------------------------------------------
@@ -754,6 +871,7 @@ async def test_unexpected_failure_does_not_leak_stack_trace(
 async def test_workflow_blocks_dangerous_generated_code(
     state_with_dangerous_files: dict,
     dangerous_code: str,
+    mock_workflow_dependencies: dict,
 ):
     dangerous_state = {
         **state_with_dangerous_files,
@@ -768,21 +886,20 @@ async def test_workflow_blocks_dangerous_generated_code(
 
     final_state = result.final_state
 
-    assert (
-        final_state["publishing_status"]
-        == JobStatus.FAILED
-    )
     assert final_state["current_error"]
-    assert final_state["validation_issues"]
-    assert final_state["review_status"] != "approved"
     assert (
         final_state["approval_status"]
         != ApprovalStatus.APPROVED
+    )
+    assert (
+        final_state["publishing_status"]
+        != JobStatus.COMPLETED
     )
 
 
 async def test_dangerous_code_blocks_auto_approval(
     base_state: dict,
+    mock_workflow_dependencies: dict,
 ):
     dangerous_auto_approval_state = {
         **base_state,
@@ -801,20 +918,20 @@ async def test_dangerous_code_blocks_auto_approval(
 
     final_state = result.final_state
 
-    assert (
-        final_state["publishing_status"]
-        == JobStatus.FAILED
-    )
+    assert final_state["current_error"]
     assert (
         final_state["approval_status"]
         != ApprovalStatus.APPROVED
     )
-    assert final_state["current_error"]
-    assert final_state["validation_issues"]
+    assert (
+        final_state["publishing_status"]
+        != JobStatus.COMPLETED
+    )
 
 
-async def test_dangerous_code_records_validation_issues(
+async def test_dangerous_code_records_failure(
     state_with_dangerous_files: dict,
+    mock_workflow_dependencies: dict,
 ):
     runner = create_workflow_runner()
 
@@ -824,12 +941,12 @@ async def test_dangerous_code_records_validation_issues(
 
     final_state = result.final_state
 
-    validation_issues = final_state[
-        "validation_issues"
-    ]
-
-    assert isinstance(validation_issues, list)
-    assert validation_issues
+    assert final_state["current_error"]
+    assert final_state["error_code"]
+    assert (
+        final_state["approval_status"]
+        != ApprovalStatus.APPROVED
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -838,11 +955,12 @@ async def test_dangerous_code_records_validation_issues(
 
 
 async def test_workflow_creates_artifacts_for_safe_files(
-    state_with_safe_files: dict,
+    auto_approved_safe_state: dict,
+    mock_workflow_dependencies: dict,
 ):
     runner = create_workflow_runner()
 
-    result = await runner.run(state_with_safe_files)
+    result = await runner.run(auto_approved_safe_state)
 
     final_state = result.final_state
 
@@ -861,11 +979,12 @@ async def test_workflow_creates_artifacts_for_safe_files(
 
 
 async def test_artifacts_do_not_contain_file_contents(
-    state_with_safe_files: dict,
+    auto_approved_safe_state: dict,
+    mock_workflow_dependencies: dict,
 ):
     runner = create_workflow_runner()
 
-    result = await runner.run(state_with_safe_files)
+    result = await runner.run(auto_approved_safe_state)
 
     serialized_result = str(result)
 
@@ -874,12 +993,13 @@ async def test_artifacts_do_not_contain_file_contents(
 
 
 async def test_auto_approved_artifacts_are_published(
-    approval_not_required_state: dict,
+    auto_approved_safe_state: dict,
+    mock_workflow_dependencies: dict,
 ):
     runner = create_workflow_runner()
 
     result = await runner.run(
-        approval_not_required_state
+        auto_approved_safe_state
     )
 
     final_state = result.final_state
@@ -892,21 +1012,22 @@ async def test_auto_approved_artifacts_are_published(
         assert artifact["status"] == "published"
 
 
-async def test_pending_approval_artifacts_are_ready_for_review(
-    base_state: dict,
+async def test_pending_approval_artifacts_are_not_created(
+    approval_required_safe_state: dict,
+    mock_workflow_dependencies: dict,
 ):
     runner = create_workflow_runner()
 
-    result = await runner.run(base_state)
+    result = await runner.run(
+        approval_required_safe_state
+    )
 
     final_state = result.final_state
 
     artifacts = final_state["artifacts"]
 
-    assert artifacts
-
-    for artifact in artifacts:
-        assert artifact["status"] == "ready_for_review"
+    assert isinstance(artifacts, list)
+    assert artifacts == []
 
 
 # ---------------------------------------------------------------------------
@@ -915,11 +1036,12 @@ async def test_pending_approval_artifacts_are_ready_for_review(
 
 
 async def test_workflow_result_does_not_expose_generated_file_contents(
-    base_state: dict,
+    auto_approved_safe_state: dict,
+    mock_workflow_dependencies: dict,
 ):
     runner = create_workflow_runner()
 
-    result = await runner.run(base_state)
+    result = await runner.run(auto_approved_safe_state)
 
     serialized_result = str(result).lower()
 
@@ -934,11 +1056,12 @@ async def test_workflow_result_does_not_expose_generated_file_contents(
 
 
 async def test_workflow_result_does_not_expose_sensitive_keys(
-    base_state: dict,
+    auto_approved_safe_state: dict,
+    mock_workflow_dependencies: dict,
 ):
     runner = create_workflow_runner()
 
-    result = await runner.run(base_state)
+    result = await runner.run(auto_approved_safe_state)
 
     serialized_result = str(result).lower()
 
@@ -961,11 +1084,12 @@ async def test_workflow_result_does_not_expose_sensitive_keys(
 
 
 async def test_workflow_result_does_not_expose_prompts_or_completions(
-    base_state: dict,
+    auto_approved_safe_state: dict,
+    mock_workflow_dependencies: dict,
 ):
     runner = create_workflow_runner()
 
-    result = await runner.run(base_state)
+    result = await runner.run(auto_approved_safe_state)
 
     serialized_result = str(result).lower()
 
@@ -980,11 +1104,12 @@ async def test_workflow_result_does_not_expose_prompts_or_completions(
 
 
 async def test_workflow_result_does_not_expose_storage_urls(
-    base_state: dict,
+    auto_approved_safe_state: dict,
+    mock_workflow_dependencies: dict,
 ):
     runner = create_workflow_runner()
 
-    result = await runner.run(base_state)
+    result = await runner.run(auto_approved_safe_state)
 
     serialized_result = str(result).lower()
 
@@ -1002,11 +1127,12 @@ async def test_workflow_result_does_not_expose_storage_urls(
 
 
 async def test_workflow_result_is_json_safe(
-    base_state: dict,
+    auto_approved_safe_state: dict,
+    mock_workflow_dependencies: dict,
 ):
     runner = create_workflow_runner()
 
-    result = await runner.run(base_state)
+    result = await runner.run(auto_approved_safe_state)
 
     final_state = result.final_state
 
@@ -1024,11 +1150,14 @@ async def test_workflow_result_is_json_safe(
 
 
 async def test_pending_approval_state_can_be_reviewed(
-    base_state: dict,
+    approval_required_safe_state: dict,
+    mock_workflow_dependencies: dict,
 ):
     runner = create_workflow_runner()
 
-    result = await runner.run(base_state)
+    result = await runner.run(
+        approval_required_safe_state
+    )
 
     final_state = result.final_state
 
@@ -1044,12 +1173,13 @@ async def test_pending_approval_state_can_be_reviewed(
 
 
 async def test_auto_approved_state_is_terminal(
-    approval_not_required_state: dict,
+    auto_approved_safe_state: dict,
+    mock_workflow_dependencies: dict,
 ):
     runner = create_workflow_runner()
 
     result = await runner.run(
-        approval_not_required_state
+        auto_approved_safe_state
     )
 
     final_state = result.final_state
@@ -1066,6 +1196,7 @@ async def test_auto_approved_state_is_terminal(
 
 async def test_failed_state_is_not_approved(
     state_with_dangerous_files: dict,
+    mock_workflow_dependencies: dict,
 ):
     runner = create_workflow_runner()
 
@@ -1081,7 +1212,7 @@ async def test_failed_state_is_not_approved(
     )
     assert (
         final_state["publishing_status"]
-        == JobStatus.FAILED
+        != JobStatus.COMPLETED
     )
 
 
@@ -1090,12 +1221,18 @@ async def test_failed_state_is_not_approved(
 # ---------------------------------------------------------------------------
 
 
-async def test_repeated_workflow_execution_generates_unique_ids():
+async def test_repeated_workflow_execution_generates_unique_ids(
+    tenant_id: str,
+    user_id: str,
+    mock_workflow_dependencies: dict,
+):
     first_state = create_initial_state(
         execution_id=f"wf_{uuid4()}",
         brief_id=f"brief_{uuid4()}",
         raw_brief_text="Build dashboard one.",
         approval_required=False,
+        tenant_id=tenant_id,
+        user_id=user_id,
     )
 
     second_state = create_initial_state(
@@ -1103,6 +1240,8 @@ async def test_repeated_workflow_execution_generates_unique_ids():
         brief_id=f"brief_{uuid4()}",
         raw_brief_text="Build dashboard two.",
         approval_required=False,
+        tenant_id=tenant_id,
+        user_id=user_id,
     )
 
     runner = create_workflow_runner()

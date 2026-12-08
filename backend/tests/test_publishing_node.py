@@ -1,14 +1,16 @@
 ﻿"""
 Tests for the publishing workflow node.
 
-These tests cover approval gating, generated-file validation, dangerous-code
-detection, auto-approval behavior, artifact preparation, and workflow-state
-transitions.
+These tests cover generated-file validation, dangerous-code detection,
+approval gating, artifact preparation, workflow-state transitions, and
+prevention of generated-source leakage.
 """
 
 from __future__ import annotations
 
 import asyncio
+from copy import deepcopy
+from uuid import uuid4
 
 import pytest
 
@@ -22,13 +24,20 @@ from app.graph.nodes.publishing_node import publishing_node
 from app.graph.state import create_initial_state
 
 
+# ---------------------------------------------------------------------------
+# Fixtures
+# ---------------------------------------------------------------------------
+
+
 @pytest.fixture
 def state():
-    """Return a valid initial workflow state."""
+    """Return a valid initial workflow state requiring approval."""
     return create_initial_state(
         execution_id="wf_123",
         brief_id="brief_456",
         raw_brief_text="Build a dashboard.",
+        tenant_id=str(uuid4()),
+        user_id=str(uuid4()),
         approval_required=True,
     )
 
@@ -50,6 +59,17 @@ def state_without_approval(state_with_safe_files):
     return {
         **state_with_safe_files,
         "approval_required": False,
+    }
+
+
+@pytest.fixture
+def state_explicitly_approved(state_with_safe_files):
+    """Return workflow state explicitly approved for publication."""
+    return {
+        **state_with_safe_files,
+        "approval_required": False,
+        "approval_status": ApprovalStatus.APPROVED,
+        "review_status": "approved",
     }
 
 
@@ -93,6 +113,36 @@ async def test_publishing_rejects_invalid_generated_files_type(state):
         await publishing_node(state_with_invalid_files)
 
 
+async def test_publishing_rejects_unsafe_generated_path(state):
+    unsafe_files_state = {
+        **state,
+        "generated_code_files": {
+            "../secret.py": "print('hello')",
+        },
+    }
+
+    result = await publishing_node(unsafe_files_state)
+
+    assert result["publishing_status"] == JobStatus.FAILED
+    assert result["workflow_status"] == JobStatus.FAILED
+    assert result["review_status"] == "rejected"
+    assert result["approval_status"] == ApprovalStatus.PENDING
+    assert result["current_error"]
+    assert result["validation_issues"]
+
+
+async def test_publishing_rejects_empty_generated_content(state):
+    empty_content_state = {
+        **state,
+        "generated_code_files": {
+            "app/main.py": "   ",
+        },
+    }
+
+    with pytest.raises(WorkflowStateError):
+        await publishing_node(empty_content_state)
+
+
 # ---------------------------------------------------------------------------
 # Approval-required publishing
 # ---------------------------------------------------------------------------
@@ -106,21 +156,15 @@ async def test_publishing_prepares_approval(
     )
 
     assert result["review_status"] == "pending_approval"
-    assert (
-        result["approval_status"]
-        == ApprovalStatus.PENDING
-    )
-    assert (
-        result["publishing_status"]
-        == JobStatus.PROCESSING
-    )
-    assert (
-        result["current_step"]
-        == WorkflowStep.PUBLISHING
-    )
+    assert result["approval_status"] == ApprovalStatus.PENDING
+    assert result["approval_required"] is True
+    assert result["publishing_status"] == JobStatus.PROCESSING
+    assert result["workflow_status"] == JobStatus.PROCESSING
+    assert result["current_step"] == WorkflowStep.PUBLISHING
     assert result["artifacts"]
-    assert not result["current_error"]
-    assert not result["validation_issues"]
+    assert result["published_artifact_ids"] == []
+    assert result["current_error"] is None
+    assert "validation_issues" not in result
 
 
 async def test_publishing_creates_artifact_metadata(
@@ -133,13 +177,17 @@ async def test_publishing_creates_artifact_metadata(
     artifacts = result["artifacts"]
 
     assert isinstance(artifacts, list)
-    assert len(artifacts) >= 1
+    assert len(artifacts) == 1
 
     artifact = artifacts[0]
 
+    assert artifact["artifact_type"] == "generated_code_file"
     assert artifact["path"] == "app/main.py"
-    assert artifact["artifact_type"] == "code"
     assert artifact["status"] == "ready_for_review"
+    assert artifact["size_chars"] == len("print('hello')")
+    assert artifact["checksum"]
+    assert artifact["created_at"]
+    assert artifact["uri"] is None
 
 
 async def test_publishing_does_not_publish_when_approval_required(
@@ -151,48 +199,57 @@ async def test_publishing_does_not_publish_when_approval_required(
 
     assert result["publishing_status"] != JobStatus.COMPLETED
     assert result["approval_status"] == ApprovalStatus.PENDING
+    assert result["published_artifact_ids"] == []
+
+
+async def test_publishing_artifacts_do_not_contain_source_content(
+    state_with_safe_files,
+):
+    result = await publishing_node(
+        state_with_safe_files
+    )
+
+    serialized_artifacts = str(result["artifacts"])
+
+    assert "print('hello')" not in serialized_artifacts
 
 
 # ---------------------------------------------------------------------------
-# Auto-approval publishing
+# Approval gating
 # ---------------------------------------------------------------------------
 
 
-async def test_publishing_auto_approves_when_not_required(
+async def test_approval_not_required_alone_does_not_publish(
     state_without_approval,
 ):
     result = await publishing_node(
         state_without_approval
+    )
+
+    assert result["review_status"] == "pending_approval"
+    assert result["approval_status"] == ApprovalStatus.PENDING
+    assert result["publishing_status"] == JobStatus.PROCESSING
+    assert result["artifacts"][0]["status"] == "ready_for_review"
+    assert result["published_artifact_ids"] == []
+
+
+async def test_explicit_approval_publishes_generated_files(
+    state_explicitly_approved,
+):
+    result = await publishing_node(
+        state_explicitly_approved
     )
 
     assert result["review_status"] == "approved"
-    assert (
-        result["approval_status"]
-        == ApprovalStatus.APPROVED
-    )
-    assert (
-        result["publishing_status"]
-        == JobStatus.COMPLETED
-    )
-    assert (
-        result["current_step"]
-        == WorkflowStep.PUBLISHING
-    )
+    assert result["approval_status"] == ApprovalStatus.APPROVED
+    assert result["approval_required"] is False
+    assert result["publishing_status"] == JobStatus.COMPLETED
+    assert result["workflow_status"] == JobStatus.COMPLETED
+    assert result["current_step"] == WorkflowStep.PUBLISHING
     assert result["artifacts"]
-    assert not result["current_error"]
-
-
-async def test_auto_approval_publishes_generated_files(
-    state_without_approval,
-):
-    result = await publishing_node(
-        state_without_approval
-    )
-
-    artifacts = result["artifacts"]
-
-    assert artifacts
-    assert artifacts[0]["status"] == "published"
+    assert result["artifacts"][0]["status"] == "published"
+    assert result["published_artifact_ids"]
+    assert result["current_error"] is None
 
 
 # ---------------------------------------------------------------------------
@@ -225,23 +282,22 @@ async def test_publishing_flags_dangerous_code(
         state_with_dangerous_code
     )
 
-    assert (
-        result["publishing_status"]
-        == JobStatus.FAILED
-    )
+    assert result["publishing_status"] == JobStatus.FAILED
+    assert result["workflow_status"] == JobStatus.FAILED
     assert result["current_error"]
     assert result["validation_issues"]
-    assert result["review_status"] != "approved"
-    assert (
-        result["approval_status"]
-        != ApprovalStatus.APPROVED
-    )
+    assert result["review_status"] == "rejected"
+    assert result["approval_status"] == ApprovalStatus.PENDING
+    assert result["artifacts"] == []
+    assert result["published_artifact_ids"] == []
 
 
-async def test_dangerous_code_blocks_auto_approval(state):
+async def test_dangerous_code_blocks_explicit_approval(state):
     state_with_dangerous_code = {
         **state,
         "approval_required": False,
+        "approval_status": ApprovalStatus.APPROVED,
+        "review_status": "approved",
         "generated_code_files": {
             "app/dangerous.py": "eval('print(1)')",
         },
@@ -251,16 +307,16 @@ async def test_dangerous_code_blocks_auto_approval(state):
         state_with_dangerous_code
     )
 
-    assert (
-        result["publishing_status"]
-        == JobStatus.FAILED
-    )
+    assert result["publishing_status"] == JobStatus.FAILED
+    assert result["workflow_status"] == JobStatus.FAILED
     assert result["current_error"]
     assert result["validation_issues"]
+    assert result["review_status"] == "rejected"
+    assert result["published_artifact_ids"] == []
 
 
 # ---------------------------------------------------------------------------
-# Validation issues
+# Validation issue reporting
 # ---------------------------------------------------------------------------
 
 
@@ -278,23 +334,21 @@ async def test_publishing_records_validation_issues(
         state_with_dangerous_code
     )
 
-    validation_issues = result[
-        "validation_issues"
-    ]
+    validation_issues = result["validation_issues"]
 
     assert isinstance(validation_issues, list)
     assert validation_issues
 
 
-async def test_safe_code_has_no_validation_issues(
+async def test_safe_code_has_no_validation_issue_field(
     state_with_safe_files,
 ):
     result = await publishing_node(
         state_with_safe_files
     )
 
-    assert not result["validation_issues"]
-    assert not result["current_error"]
+    assert "validation_issues" not in result
+    assert result["current_error"] is None
 
 
 # ---------------------------------------------------------------------------
@@ -309,21 +363,17 @@ async def test_publishing_sets_current_step(
         state_with_safe_files
     )
 
-    assert (
-        result["current_step"]
-        == WorkflowStep.PUBLISHING
-    )
+    assert result["current_step"] == WorkflowStep.PUBLISHING
 
 
-async def test_publishing_preserves_execution_identity(
+async def test_publishing_does_not_mutate_original_state(
     state_with_safe_files,
 ):
-    result = await publishing_node(
-        state_with_safe_files
-    )
+    original_state = deepcopy(state_with_safe_files)
 
-    assert result["execution_id"] == "wf_123"
-    assert result["brief_id"] == "brief_456"
+    await publishing_node(state_with_safe_files)
+
+    assert state_with_safe_files == original_state
 
 
 async def test_publishing_does_not_expose_generated_file_contents(
@@ -336,3 +386,19 @@ async def test_publishing_does_not_expose_generated_file_contents(
     serialized_result = str(result)
 
     assert "print('hello')" not in serialized_result
+
+
+# ---------------------------------------------------------------------------
+# Convenience runner
+# ---------------------------------------------------------------------------
+
+
+if __name__ == "__main__":
+    raise SystemExit(
+        pytest.main(
+            [
+                __file__,
+                "-v",
+            ]
+        )
+    )

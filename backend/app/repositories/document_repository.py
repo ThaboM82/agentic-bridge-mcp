@@ -17,7 +17,7 @@ from app.core.enums import (
     DocumentType,
 )
 from app.core.exceptions import ValidationError
-from app.models.document_model import DocumentModel
+from app.models.documents import DocumentModel
 from app.repositories.base_repository import BaseRepository
 
 

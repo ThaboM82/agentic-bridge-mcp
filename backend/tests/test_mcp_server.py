@@ -27,8 +27,8 @@ from app.core.exceptions import (
     ValidationError,
     WorkflowStateError,
 )
-from app.mcp_server.auth import MCPPrincipal
-from app.mcp_server.server import (
+from mcp_server.auth import MCPPrincipal
+from mcp_server.server import (
     MCP_SERVER_NAME,
     MCP_SERVER_VERSION,
     _require_string,

@@ -1,30 +1,30 @@
-"""
-LangGraph workflow guards and routing conditions.
+"""LangGraph routing guards.
 
-This module contains pure, deterministic guard functions used by conditional
-edges. Guards inspect workflow state and return routing decisions; they do not
-mutate state, invoke providers, access databases, or implement business policy
-beyond workflow routing.
+Pure, side-effect-free helpers that decide which route a workflow takes
+after each node. Guards read workflow state defensively, never raise on
+malformed state, and log only bounded, non-sensitive routing decisions.
 
-Security and reliability rules:
-- Treat workflow state as untrusted input.
-- Never raise from a guard; return a safe fallback route instead.
-- Never log prompt text, generated code, document contents, embeddings, or
-  credentials.
-- Keep guards synchronous, fast, and side-effect free.
-- Use explicit route constants so conditional edges remain auditable.
+Routing principles:
+- Cancellation is always evaluated first, before errors or retries.
+- Non-recoverable errors fail the workflow immediately.
+- Recoverable errors retry while retry attempts remain.
+- Ambiguous or exhausted outcomes are escalated to human review rather
+  than silently continuing.
+- Guards never mutate workflow state.
 """
 
 from __future__ import annotations
 
 import logging
-from typing import Any, Literal
+from typing import (
+    Any,
+    Literal,
+)
 
 from app.core.enums import (
     JobStatus,
     WorkflowStep,
 )
-
 
 logger = logging.getLogger(
     "agentic_bridge.graph.guards",
@@ -37,23 +37,26 @@ RouteName = Literal[
     "human_review",
     "failed",
     "end",
+    "cancelled",
     "unknown",
 ]
 
+
 MAX_ROUTE_REASON_CHARS = 500
+DEFAULT_MAX_RETRIES = 3
 
 
 # ---------------------------------------------------------------------------
 # Route constants
 # ---------------------------------------------------------------------------
 
+
 ROUTE_CONTINUE: RouteName = "continue"
 ROUTE_RETRY: RouteName = "retry"
-ROUTE_HUMAN_REVIEW: RouteName = (
-    "human_review"
-)
+ROUTE_HUMAN_REVIEW: RouteName = "human_review"
 ROUTE_FAILED: RouteName = "failed"
 ROUTE_END: RouteName = "end"
+ROUTE_CANCELLED: RouteName = "cancelled"
 ROUTE_UNKNOWN: RouteName = "unknown"
 
 
@@ -67,8 +70,21 @@ def _safe_get(
     key: str,
     default: Any = None,
 ) -> Any:
-    """Safely read a workflow-state value."""
-    if not isinstance(state, dict):
+    """
+    Safely read a workflow-state value.
+
+    Args:
+        state: Workflow state. Non-dictionary values are tolerated.
+        key: State key to read.
+        default: Value returned when the state or key is unusable.
+
+    Returns:
+        The state value, or the default.
+    """
+    if not isinstance(
+        state,
+        dict,
+    ):
         return default
 
     return state.get(
@@ -80,14 +96,28 @@ def _safe_get(
 def _is_truthy(
     value: Any,
 ) -> bool:
-    """Return whether a state value should be treated as true."""
+    """
+    Return whether a state value should be treated as true.
+
+    Args:
+        value: Arbitrary state value.
+
+    Returns:
+        True when the value represents an affirmative flag.
+    """
     if value is None:
         return False
 
-    if isinstance(value, bool):
+    if isinstance(
+        value,
+        bool,
+    ):
         return value
 
-    if isinstance(value, str):
+    if isinstance(
+        value,
+        str,
+    ):
         return value.strip().lower() in {
             "true",
             "1",
@@ -95,12 +125,23 @@ def _is_truthy(
             "y",
         }
 
-    if isinstance(value, (int, float)):
+    if isinstance(
+        value,
+        (
+            int,
+            float,
+        ),
+    ):
         return value > 0
 
     if isinstance(
         value,
-        (list, tuple, set, dict),
+        (
+            list,
+            tuple,
+            set,
+            dict,
+        ),
     ):
         return len(value) > 0
 
@@ -110,17 +151,29 @@ def _is_truthy(
 def _normalize_status(
     value: Any,
 ) -> str | None:
-    """Normalize a status-like state value."""
+    """
+    Normalize a status-like state value.
+
+    Args:
+        value: A ``JobStatus`` member or status string.
+
+    Returns:
+        A lowercase status string, or ``None`` when absent or unusable.
+    """
     if value is None:
         return None
 
-    if isinstance(value, JobStatus):
+    if isinstance(
+        value,
+        JobStatus,
+    ):
         return value.value
 
-    if isinstance(value, str):
-        normalized_value = (
-            value.strip().lower()
-        )
+    if isinstance(
+        value,
+        str,
+    ):
+        normalized_value = value.strip().lower()
 
         return normalized_value or None
 
@@ -130,21 +183,59 @@ def _normalize_status(
 def _normalize_step(
     value: Any,
 ) -> str | None:
-    """Normalize a workflow-step state value."""
+    """
+    Normalize a workflow-step state value.
+
+    Args:
+        value: A ``WorkflowStep`` member or step string.
+
+    Returns:
+        A lowercase step string, or ``None`` when absent or unusable.
+    """
     if value is None:
         return None
 
-    if isinstance(value, WorkflowStep):
+    if isinstance(
+        value,
+        WorkflowStep,
+    ):
         return value.value
 
-    if isinstance(value, str):
-        normalized_value = (
-            value.strip().lower()
-        )
+    if isinstance(
+        value,
+        str,
+    ):
+        normalized_value = value.strip().lower()
 
         return normalized_value or None
 
     return None
+
+
+def _safe_int(
+    value: Any,
+    default: int,
+) -> int:
+    """
+    Return an integer state value, rejecting booleans and non-integers.
+
+    Args:
+        value: Arbitrary state value.
+        default: Value returned when the input is not a valid integer.
+
+    Returns:
+        The integer value, or the default.
+    """
+    if isinstance(
+        value,
+        bool,
+    ) or not isinstance(
+        value,
+        int,
+    ):
+        return default
+
+    return value
 
 
 def _log_route_decision(
@@ -153,15 +244,20 @@ def _log_route_decision(
     route: RouteName,
     reason: str,
 ) -> None:
-    """Log a bounded, non-sensitive routing decision."""
+    """
+    Log a bounded, non-sensitive routing decision.
+
+    Args:
+        execution_id: Workflow execution identifier, if known.
+        route: Selected route.
+        reason: Human-readable routing reason. Truncated before logging.
+    """
     logger.info(
         "workflow_route_selected",
         extra={
             "execution_id": execution_id,
             "route": route,
-            "reason": reason[
-                :MAX_ROUTE_REASON_CHARS
-            ],
+            "reason": reason[:MAX_ROUTE_REASON_CHARS],
         },
     )
 
@@ -171,53 +267,130 @@ def _log_route_decision(
 # ---------------------------------------------------------------------------
 
 
+def is_workflow_cancelled(
+    state: dict[str, Any],
+) -> bool:
+    """
+    Return whether the workflow was cancelled by a user or operator.
+
+    A workflow is cancelled when cancellation was requested or when its
+    workflow status has already been set to cancelled.
+
+    Args:
+        state: Current workflow state.
+
+    Returns:
+        True when the workflow is cancelled or cancellation is pending.
+    """
+    if _is_truthy(
+        _safe_get(
+            state,
+            "cancel_requested",
+        ),
+    ):
+        return True
+
+    cancelled_value = JobStatus.CANCELLED.value
+
+    return cancelled_value in {
+        _normalize_status(
+            _safe_get(
+                state,
+                "workflow_status",
+            ),
+        ),
+        _normalize_status(
+            _safe_get(
+                state,
+                "status",
+            ),
+        ),
+    }
+
+
+def is_workflow_paused(
+    state: dict[str, Any],
+) -> bool:
+    """
+    Return whether the workflow is explicitly paused.
+
+    Args:
+        state: Current workflow state.
+
+    Returns:
+        True when a pause has been requested.
+    """
+    return _is_truthy(
+        _safe_get(
+            state,
+            "pause_requested",
+        ),
+    )
+
 def should_retry(
     state: dict[str, Any],
 ) -> bool:
     """
-    Return whether the current failed step is recoverable and retries remain.
+    Return whether the failed step may be retried.
+
+    A retry is allowed only when the workflow is not cancelled, the error
+    is recoverable, and retry attempts remain.
+
+    Error-recording rules:
+    - A state that does not carry ``current_error`` at all relies on the
+      recoverable flag alone.
+    - A state with an explicitly empty ``current_error`` and no prior
+      retries has no failure to retry.
+    - A state with an empty ``current_error`` but a positive retry count
+      has already failed at least once, so the retry budget decides.
+
+    Args:
+        state: Current workflow state.
+
+    Returns:
+        True when the workflow should retry the failed step.
     """
-    recoverable_error = _is_truthy(
+    if is_workflow_cancelled(state):
+        return False
+
+    if not _is_truthy(
         _safe_get(
             state,
             "recoverable_error",
         ),
-    )
+    ):
+        return False
 
-    retry_count = _safe_get(
-        state,
-        "retry_count",
+    retry_count = _safe_int(
+        _safe_get(
+            state,
+            "retry_count",
+            0,
+        ),
         0,
     )
 
-    if not isinstance(
-        retry_count,
-        int,
-    ) or isinstance(
-        retry_count,
-        bool,
-    ):
-        retry_count = 0
-
-    max_retries = _safe_get(
-        state,
-        "max_retries",
-        3,
+    max_retries = _safe_int(
+        _safe_get(
+            state,
+            "max_retries",
+            DEFAULT_MAX_RETRIES,
+        ),
+        DEFAULT_MAX_RETRIES,
     )
 
-    if not isinstance(
-        max_retries,
-        int,
-    ) or isinstance(
-        max_retries,
-        bool,
+    if (
+        isinstance(
+            state,
+            dict,
+        )
+        and "current_error" in state
+        and not state["current_error"]
+        and retry_count == 0
     ):
-        max_retries = 3
+        return False
 
-    return (
-        recoverable_error
-        and retry_count < max_retries
-    )
+    return retry_count < max_retries
 
 
 def has_blocking_error(
@@ -225,23 +398,25 @@ def has_blocking_error(
 ) -> bool:
     """
     Return whether the workflow has a non-recoverable error.
+
+    Args:
+        state: Current workflow state.
+
+    Returns:
+        True when an error is recorded and it is not recoverable.
     """
-    current_error = _safe_get(
+    if not _safe_get(
         state,
         "current_error",
-    )
-
-    if not current_error:
+    ):
         return False
 
-    recoverable_error = _is_truthy(
+    return not _is_truthy(
         _safe_get(
             state,
             "recoverable_error",
         ),
     )
-
-    return not recoverable_error
 
 
 def requires_human_approval(
@@ -249,6 +424,12 @@ def requires_human_approval(
 ) -> bool:
     """
     Return whether workflow output requires human approval.
+
+    Args:
+        state: Current workflow state.
+
+    Returns:
+        True when approval is required or review is pending.
     """
     approval_required = _is_truthy(
         _safe_get(
@@ -266,8 +447,7 @@ def requires_human_approval(
 
     return (
         approval_required
-        or review_status
-        == "pending_approval"
+        or review_status == "pending_approval"
     )
 
 
@@ -276,6 +456,12 @@ def is_validation_passed(
 ) -> bool:
     """
     Return whether validation completed without blocking errors.
+
+    Args:
+        state: Current workflow state.
+
+    Returns:
+        True when validation passed, warned, or completed.
     """
     validation_outcome = _normalize_status(
         _safe_get(
@@ -297,8 +483,7 @@ def is_validation_passed(
             "passed",
             "warning",
         }
-        or validation_status
-        == JobStatus.COMPLETED.value
+        or validation_status == JobStatus.COMPLETED.value
     )
 
 
@@ -307,6 +492,12 @@ def is_validation_failed(
 ) -> bool:
     """
     Return whether validation failed.
+
+    Args:
+        state: Current workflow state.
+
+    Returns:
+        True when the validation outcome or status is failed.
     """
     validation_outcome = _normalize_status(
         _safe_get(
@@ -324,8 +515,7 @@ def is_validation_failed(
 
     return (
         validation_outcome == "failed"
-        or validation_status
-        == JobStatus.FAILED.value
+        or validation_status == JobStatus.FAILED.value
     )
 
 
@@ -334,6 +524,12 @@ def has_generated_artifacts(
 ) -> bool:
     """
     Return whether the workflow produced generated artifacts.
+
+    Args:
+        state: Current workflow state.
+
+    Returns:
+        True when at least one generated code file exists.
     """
     generated_files = _safe_get(
         state,
@@ -355,6 +551,12 @@ def has_retrieval_context(
 ) -> bool:
     """
     Return whether the workflow retrieved usable context.
+
+    Args:
+        state: Current workflow state.
+
+    Returns:
+        True when at least one retrieval match exists.
     """
     retrieval_matches = _safe_get(
         state,
@@ -376,6 +578,12 @@ def has_requirements(
 ) -> bool:
     """
     Return whether the workflow extracted usable requirements.
+
+    Args:
+        state: Current workflow state.
+
+    Returns:
+        True when at least one requirement was extracted.
     """
     requirements = _safe_get(
         state,
@@ -392,34 +600,6 @@ def has_requirements(
     return len(requirements) > 0
 
 
-def is_workflow_cancelled(
-    state: dict[str, Any],
-) -> bool:
-    """
-    Return whether the workflow was cancelled by a user or operator.
-    """
-    return _is_truthy(
-        _safe_get(
-            state,
-            "cancel_requested",
-        ),
-    )
-
-
-def is_workflow_paused(
-    state: dict[str, Any],
-) -> bool:
-    """
-    Return whether the workflow is explicitly paused.
-    """
-    return _is_truthy(
-        _safe_get(
-            state,
-            "pause_requested",
-        ),
-    )
-
-
 # ---------------------------------------------------------------------------
 # Routing functions
 # ---------------------------------------------------------------------------
@@ -430,6 +610,18 @@ def route_after_retrieval(
 ) -> RouteName:
     """
     Route after the retrieval node.
+
+    Routes to:
+    - ``end`` when cancellation was requested.
+    - ``failed`` on a non-recoverable error.
+    - ``retry`` on a recoverable error with attempts remaining.
+    - ``continue`` otherwise.
+
+    Args:
+        state: Current workflow state.
+
+    Returns:
+        The selected route.
     """
     execution_id = _safe_get(
         state,
@@ -439,29 +631,23 @@ def route_after_retrieval(
     try:
         if is_workflow_cancelled(state):
             route: RouteName = ROUTE_END
-            reason = (
-                "Workflow cancellation requested."
-            )
+            reason = "Workflow cancellation requested."
 
         elif has_blocking_error(state):
             route = ROUTE_FAILED
             reason = (
-                "Retrieval failed with a "
-                "non-recoverable error."
+                "Retrieval failed with a non-recoverable error."
             )
 
         elif should_retry(state):
             route = ROUTE_RETRY
             reason = (
-                "Retrieval failed with a "
-                "recoverable error."
+                "Retrieval failed with a recoverable error."
             )
 
         else:
             route = ROUTE_CONTINUE
-            reason = (
-                "Retrieval completed."
-            )
+            reason = "Retrieval completed."
 
         _log_route_decision(
             execution_id=execution_id,
@@ -487,6 +673,19 @@ def route_after_requirements(
 ) -> RouteName:
     """
     Route after the requirements node.
+
+    Routes to:
+    - ``cancelled`` when cancellation was requested.
+    - ``failed`` on a non-recoverable error.
+    - ``retry`` on a recoverable error with attempts remaining.
+    - ``human_review`` when no usable requirements were extracted.
+    - ``continue`` otherwise.
+
+    Args:
+        state: Current workflow state.
+
+    Returns:
+        The selected route.
     """
     execution_id = _safe_get(
         state,
@@ -495,30 +694,25 @@ def route_after_requirements(
 
     try:
         if is_workflow_cancelled(state):
-            route: RouteName = ROUTE_END
-            reason = (
-                "Workflow cancellation requested."
-            )
+            route: RouteName = ROUTE_CANCELLED
+            reason = "Workflow cancellation requested."
 
         elif has_blocking_error(state):
             route = ROUTE_FAILED
             reason = (
-                "Requirements extraction failed "
-                "permanently."
+                "Requirements extraction failed permanently."
             )
 
         elif should_retry(state):
             route = ROUTE_RETRY
             reason = (
-                "Requirements extraction can be "
-                "retried."
+                "Requirements extraction can be retried."
             )
 
         elif not has_requirements(state):
             route = ROUTE_HUMAN_REVIEW
             reason = (
-                "No usable requirements were "
-                "extracted."
+                "No usable requirements were extracted."
             )
 
         else:
@@ -551,6 +745,18 @@ def route_after_design(
 ) -> RouteName:
     """
     Route after the design node.
+
+    Routes to:
+    - ``end`` when cancellation was requested.
+    - ``failed`` on a non-recoverable error.
+    - ``retry`` on a recoverable error with attempts remaining.
+    - ``continue`` otherwise.
+
+    Args:
+        state: Current workflow state.
+
+    Returns:
+        The selected route.
     """
     execution_id = _safe_get(
         state,
@@ -560,28 +766,19 @@ def route_after_design(
     try:
         if is_workflow_cancelled(state):
             route: RouteName = ROUTE_END
-            reason = (
-                "Workflow cancellation requested."
-            )
+            reason = "Workflow cancellation requested."
 
         elif has_blocking_error(state):
             route = ROUTE_FAILED
-            reason = (
-                "Design generation failed "
-                "permanently."
-            )
+            reason = "Design generation failed permanently."
 
         elif should_retry(state):
             route = ROUTE_RETRY
-            reason = (
-                "Design generation can be retried."
-            )
+            reason = "Design generation can be retried."
 
         else:
             route = ROUTE_CONTINUE
-            reason = (
-                "Design generation completed."
-            )
+            reason = "Design generation completed."
 
         _log_route_decision(
             execution_id=execution_id,
@@ -607,6 +804,19 @@ def route_after_generation(
 ) -> RouteName:
     """
     Route after the code-generation node.
+
+    Routes to:
+    - ``end`` when cancellation was requested.
+    - ``failed`` on a non-recoverable error.
+    - ``retry`` on a recoverable error with attempts remaining.
+    - ``human_review`` when no generated artifacts were produced.
+    - ``continue`` otherwise.
+
+    Args:
+        state: Current workflow state.
+
+    Returns:
+        The selected route.
     """
     execution_id = _safe_get(
         state,
@@ -616,37 +826,25 @@ def route_after_generation(
     try:
         if is_workflow_cancelled(state):
             route: RouteName = ROUTE_END
-            reason = (
-                "Workflow cancellation requested."
-            )
+            reason = "Workflow cancellation requested."
 
         elif has_blocking_error(state):
             route = ROUTE_FAILED
-            reason = (
-                "Code generation failed "
-                "permanently."
-            )
+            reason = "Code generation failed permanently."
 
         elif should_retry(state):
             route = ROUTE_RETRY
-            reason = (
-                "Code generation can be retried."
-            )
+            reason = "Code generation can be retried."
 
-        elif not has_generated_artifacts(
-            state,
-        ):
+        elif not has_generated_artifacts(state):
             route = ROUTE_HUMAN_REVIEW
             reason = (
-                "No generated artifacts were "
-                "produced."
+                "No generated artifacts were produced."
             )
 
         else:
             route = ROUTE_CONTINUE
-            reason = (
-                "Code generation completed."
-            )
+            reason = "Code generation completed."
 
         _log_route_decision(
             execution_id=execution_id,
@@ -672,6 +870,20 @@ def route_after_validation(
 ) -> RouteName:
     """
     Route after the validation node.
+
+    Routes to:
+    - ``cancelled`` when cancellation was requested.
+    - ``failed`` on a blocking error, or when validation failed with no
+      recovery path.
+    - ``retry`` when validation failed but a retry is available.
+    - ``human_review`` when validation passed, is inconclusive, or failed
+      recoverably after retry attempts were exhausted.
+
+    Args:
+        state: Current workflow state.
+
+    Returns:
+        The selected route.
     """
     execution_id = _safe_get(
         state,
@@ -680,38 +892,45 @@ def route_after_validation(
 
     try:
         if is_workflow_cancelled(state):
-            route: RouteName = ROUTE_END
-            reason = (
-                "Workflow cancellation requested."
-            )
+            route: RouteName = ROUTE_CANCELLED
+            reason = "Workflow cancellation requested."
 
         elif has_blocking_error(state):
             route = ROUTE_FAILED
             reason = (
-                "Validation failed with a "
-                "non-recoverable error."
+                "Validation failed with a non-recoverable error."
             )
 
         elif is_validation_failed(state):
             if should_retry(state):
                 route = ROUTE_RETRY
                 reason = (
-                    "Validation failed but is "
-                    "recoverable."
+                    "Validation failed but is recoverable."
+                )
+
+            elif _is_truthy(
+                _safe_get(
+                    state,
+                    "recoverable_error",
+                ),
+            ):
+                route = ROUTE_HUMAN_REVIEW
+                reason = (
+                    "Validation failed and retry attempts "
+                    "are exhausted."
                 )
 
             else:
-                route = ROUTE_HUMAN_REVIEW
+                route = ROUTE_FAILED
                 reason = (
-                    "Validation failed and retry "
-                    "attempts are exhausted."
+                    "Validation failed with no recovery path."
                 )
 
         elif is_validation_passed(state):
             route = ROUTE_HUMAN_REVIEW
             reason = (
-                "Validation completed; human "
-                "approval is required."
+                "Validation completed; human approval "
+                "is required."
             )
 
         else:
@@ -744,6 +963,18 @@ def route_after_review(
 ) -> RouteName:
     """
     Route after human review.
+
+    Routes to:
+    - ``continue`` when the reviewer approved.
+    - ``retry`` when the reviewer requested changes.
+    - ``failed`` when the reviewer rejected the workflow.
+    - ``human_review`` while the decision is still pending.
+
+    Args:
+        state: Current workflow state.
+
+    Returns:
+        The selected route.
     """
     execution_id = _safe_get(
         state,
@@ -759,21 +990,14 @@ def route_after_review(
         )
 
         if review_status == "approved":
-            route: RouteName = (
-                ROUTE_CONTINUE
-            )
+            route: RouteName = ROUTE_CONTINUE
             reason = (
                 "Workflow approved by human reviewer."
             )
 
-        elif (
-            review_status
-            == "changes_requested"
-        ):
+        elif review_status == "changes_requested":
             route = ROUTE_RETRY
-            reason = (
-                "Human reviewer requested changes."
-            )
+            reason = "Human reviewer requested changes."
 
         elif review_status == "rejected":
             route = ROUTE_FAILED
@@ -784,8 +1008,7 @@ def route_after_review(
         else:
             route = ROUTE_HUMAN_REVIEW
             reason = (
-                "Workflow is still awaiting human "
-                "review."
+                "Workflow is still awaiting human review."
             )
 
         _log_route_decision(
@@ -812,6 +1035,17 @@ def route_after_publication(
 ) -> RouteName:
     """
     Route after artifact publication.
+
+    Routes to:
+    - ``failed`` on a non-recoverable error.
+    - ``retry`` on a recoverable error with attempts remaining.
+    - ``end`` when publication completed.
+
+    Args:
+        state: Current workflow state.
+
+    Returns:
+        The selected route.
     """
     execution_id = _safe_get(
         state,
@@ -821,21 +1055,15 @@ def route_after_publication(
     try:
         if has_blocking_error(state):
             route: RouteName = ROUTE_FAILED
-            reason = (
-                "Publication failed permanently."
-            )
+            reason = "Publication failed permanently."
 
         elif should_retry(state):
             route = ROUTE_RETRY
-            reason = (
-                "Publication can be retried."
-            )
+            reason = "Publication can be retried."
 
         else:
             route = ROUTE_END
-            reason = (
-                "Workflow publication completed."
-            )
+            reason = "Workflow publication completed."
 
         _log_route_decision(
             execution_id=execution_id,
@@ -861,6 +1089,17 @@ def route_on_workflow_error(
 ) -> RouteName:
     """
     Route when a workflow node raises or records an error.
+
+    Routes to:
+    - ``retry`` when the error is recoverable and attempts remain.
+    - ``failed`` when the error is non-recoverable.
+    - ``human_review`` when a recoverable error exhausted its retries.
+
+    Args:
+        state: Current workflow state.
+
+    Returns:
+        The selected route.
     """
     execution_id = _safe_get(
         state,
@@ -871,22 +1110,20 @@ def route_on_workflow_error(
         if should_retry(state):
             route: RouteName = ROUTE_RETRY
             reason = (
-                "Recoverable workflow error can "
-                "be retried."
+                "Recoverable workflow error can be retried."
             )
 
         elif has_blocking_error(state):
             route = ROUTE_FAILED
             reason = (
-                "Non-recoverable workflow error "
-                "occurred."
+                "Non-recoverable workflow error occurred."
             )
 
         else:
             route = ROUTE_HUMAN_REVIEW
             reason = (
-                "Recoverable workflow error "
-                "exhausted retry attempts."
+                "Recoverable workflow error exhausted "
+                "retry attempts."
             )
 
         _log_route_decision(
@@ -915,10 +1152,16 @@ def route_on_start(
     Route at workflow startup.
 
     Routes to:
-    - `end` when cancellation is requested.
-    - `failed` when a blocking error is already present.
-    - `retry` when a recoverable startup error can be retried.
-    - `continue` when the workflow can begin normally.
+    - ``end`` when cancellation is requested.
+    - ``failed`` when a blocking error is already present.
+    - ``retry`` when a recoverable startup error can be retried.
+    - ``continue`` when the workflow can begin normally.
+
+    Args:
+        state: Current workflow state.
+
+    Returns:
+        The selected route.
     """
     execution_id = _safe_get(
         state,
@@ -942,15 +1185,11 @@ def route_on_start(
 
         elif should_retry(state):
             route = ROUTE_RETRY
-            reason = (
-                "Workflow startup can be retried."
-            )
+            reason = "Workflow startup can be retried."
 
         else:
             route = ROUTE_CONTINUE
-            reason = (
-                "Workflow startup completed."
-            )
+            reason = "Workflow startup completed."
 
         _log_route_decision(
             execution_id=execution_id,
@@ -976,6 +1215,16 @@ def route_on_pause(
 ) -> RouteName:
     """
     Route when a pause request is evaluated.
+
+    Routes to:
+    - ``end`` when a pause or cancellation was requested.
+    - ``continue`` when neither was requested.
+
+    Args:
+        state: Current workflow state.
+
+    Returns:
+        The selected route.
     """
     execution_id = _safe_get(
         state,
@@ -985,21 +1234,15 @@ def route_on_pause(
     try:
         if is_workflow_paused(state):
             route: RouteName = ROUTE_END
-            reason = (
-                "Workflow pause requested."
-            )
+            reason = "Workflow pause requested."
 
         elif is_workflow_cancelled(state):
             route = ROUTE_END
-            reason = (
-                "Workflow cancellation requested."
-            )
+            reason = "Workflow cancellation requested."
 
         else:
             route = ROUTE_CONTINUE
-            reason = (
-                "No pause requested."
-            )
+            reason = "No pause requested."
 
         _log_route_decision(
             execution_id=execution_id,
@@ -1025,6 +1268,17 @@ def route_on_completion(
 ) -> RouteName:
     """
     Route when workflow completion is evaluated.
+
+    Routes to:
+    - ``end`` when cancelled or when the workflow completed.
+    - ``failed`` when a blocking error is present.
+    - ``continue`` when the workflow has not yet completed.
+
+    Args:
+        state: Current workflow state.
+
+    Returns:
+        The selected route.
     """
     execution_id = _safe_get(
         state,
@@ -1041,31 +1295,21 @@ def route_on_completion(
 
         if is_workflow_cancelled(state):
             route: RouteName = ROUTE_END
-            reason = (
-                "Workflow cancellation requested."
-            )
+            reason = "Workflow cancellation requested."
 
         elif has_blocking_error(state):
             route = ROUTE_FAILED
             reason = (
-                "Workflow completed with a blocking "
-                "error."
+                "Workflow completed with a blocking error."
             )
 
-        elif (
-            current_step
-            == WorkflowStep.COMPLETED.value
-        ):
+        elif current_step == WorkflowStep.COMPLETED.value:
             route = ROUTE_END
-            reason = (
-                "Workflow completed successfully."
-            )
+            reason = "Workflow completed successfully."
 
         else:
             route = ROUTE_CONTINUE
-            reason = (
-                "Workflow has not yet completed."
-            )
+            reason = "Workflow has not yet completed."
 
         _log_route_decision(
             execution_id=execution_id,
@@ -1087,6 +1331,7 @@ def route_on_completion(
 
 
 __all__ = [
+    "ROUTE_CANCELLED",
     "ROUTE_CONTINUE",
     "ROUTE_END",
     "ROUTE_FAILED",
@@ -1096,8 +1341,8 @@ __all__ = [
     "RouteName",
     "has_blocking_error",
     "has_generated_artifacts",
-    "has_retrieval_context",
     "has_requirements",
+    "has_retrieval_context",
     "is_validation_failed",
     "is_validation_passed",
     "is_workflow_cancelled",

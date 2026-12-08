@@ -2,29 +2,37 @@
 Comprehensive tests for the FastAPI request-context and security-header
 middleware.
 
+
 These tests cover request correlation, safe upstream header handling,
 processing-time telemetry, security headers, error responses, HTTP methods,
 response integrity, and middleware behavior across multiple requests.
 """
 
+
 from __future__ import annotations
+
 
 import re
 from typing import Any
+
 
 import pytest
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from fastapi.testclient import TestClient
 
+
 from app.core.middleware import RequestContextMiddleware
+
 
 
 REQUEST_ID_PATTERN = re.compile(
     r"^req_[A-Za-z0-9_-]+$"
 )
 
+
 MAX_REQUEST_ID_LENGTH = 128
+
 
 
 @pytest.fixture
@@ -35,9 +43,11 @@ def app() -> FastAPI:
         RequestContextMiddleware
     )
 
+
     @application.get("/ping")
     async def ping() -> dict[str, str]:
         return {"status": "ok"}
+
 
     @application.get("/echo-request-id")
     async def echo_request_id(
@@ -49,6 +59,7 @@ def app() -> FastAPI:
             )
         }
 
+
     @application.post("/echo-json")
     async def echo_json(
         request: Request,
@@ -56,6 +67,7 @@ def app() -> FastAPI:
         payload: dict[str, Any] = (
             await request.json()
         )
+
 
         return JSONResponse(
             {
@@ -66,25 +78,32 @@ def app() -> FastAPI:
             }
         )
 
+
     @application.get("/error")
     async def error() -> None:
         raise RuntimeError(
             "Unexpected internal error"
         )
 
+
     @application.get("/validation-error")
     async def validation_error() -> None:
         raise ValueError("Invalid input")
+
 
     @application.get("/slow")
     async def slow() -> dict[str, str]:
         import asyncio
 
+
         await asyncio.sleep(0.01)
+
 
         return {"status": "slow"}
 
+
     return application
+
 
 
 @pytest.fixture
@@ -95,15 +114,18 @@ def client(
     return TestClient(app)
 
 
+
 # ---------------------------------------------------------------------------
 # Request ID generation
 # ---------------------------------------------------------------------------
+
 
 
 def test_request_id_is_generated(
     client: TestClient,
 ):
     response = client.get("/ping")
+
 
     assert response.status_code == 200
     assert response.headers[
@@ -118,14 +140,17 @@ def test_request_id_is_generated(
     )
 
 
+
 def test_request_id_has_expected_prefix(
     client: TestClient,
 ):
     response = client.get("/ping")
 
+
     assert response.headers[
         "X-Request-ID"
     ].startswith("req_")
+
 
 
 def test_request_id_matches_safe_pattern(
@@ -133,11 +158,14 @@ def test_request_id_matches_safe_pattern(
 ):
     response = client.get("/ping")
 
+
     request_id = response.headers[
         "X-Request-ID"
     ]
 
+
     assert REQUEST_ID_PATTERN.match(request_id)
+
 
 
 def test_request_id_is_within_length_limit(
@@ -145,11 +173,14 @@ def test_request_id_is_within_length_limit(
 ):
     response = client.get("/ping")
 
+
     request_id = response.headers[
         "X-Request-ID"
     ]
 
+
     assert len(request_id) <= MAX_REQUEST_ID_LENGTH
+
 
 
 def test_request_ids_are_unique_across_requests(
@@ -158,15 +189,19 @@ def test_request_ids_are_unique_across_requests(
     first_response = client.get("/ping")
     second_response = client.get("/ping")
 
+
     first_request_id = first_response.headers[
         "X-Request-ID"
     ]
+
 
     second_request_id = second_response.headers[
         "X-Request-ID"
     ]
 
+
     assert first_request_id != second_request_id
+
 
 
 def test_request_ids_are_unique_across_methods(
@@ -178,15 +213,18 @@ def test_request_ids_are_unique_across_methods(
         json={"value": 1},
     )
 
+
     assert (
         get_response.headers["X-Request-ID"]
         != post_response.headers["X-Request-ID"]
     )
 
 
+
 # ---------------------------------------------------------------------------
 # Upstream request ID handling
 # ---------------------------------------------------------------------------
+
 
 
 def test_valid_upstream_request_id_is_preserved(
@@ -199,11 +237,13 @@ def test_valid_upstream_request_id_is_preserved(
         },
     )
 
+
     assert response.status_code == 200
     assert (
         response.headers["X-Request-ID"]
         == "external-request-123"
     )
+
 
 
 def test_valid_uuid_request_id_is_preserved(
@@ -213,6 +253,7 @@ def test_valid_uuid_request_id_is_preserved(
         "123e4567-e89b-12d3-a456-426614174000"
     )
 
+
     response = client.get(
         "/ping",
         headers={
@@ -220,11 +261,13 @@ def test_valid_uuid_request_id_is_preserved(
         },
     )
 
+
     assert response.status_code == 200
     assert (
         response.headers["X-Request-ID"]
         == upstream_request_id
     )
+
 
 
 def test_whitespace_request_id_is_trimmed(
@@ -237,11 +280,13 @@ def test_whitespace_request_id_is_trimmed(
         },
     )
 
+
     assert response.status_code == 200
     assert (
         response.headers["X-Request-ID"]
         == "external-request-456"
     )
+
 
 
 def test_invalid_upstream_request_id_is_replaced(
@@ -256,10 +301,12 @@ def test_invalid_upstream_request_id_is_replaced(
         },
     )
 
+
     assert response.status_code == 200
     assert response.headers[
         "X-Request-ID"
     ].startswith("req_")
+
 
 
 def test_empty_upstream_request_id_is_replaced(
@@ -270,24 +317,25 @@ def test_empty_upstream_request_id_is_replaced(
         headers={"X-Request-ID": ""},
     )
 
+
     assert response.status_code == 200
     assert response.headers[
         "X-Request-ID"
     ].startswith("req_")
+
 
 
 def test_none_upstream_request_id_is_replaced(
     client: TestClient,
 ):
-    response = client.get(
-        "/ping",
-        headers={"X-Request-ID": None},
-    )
+    response = client.get("/ping")
+
 
     assert response.status_code == 200
     assert response.headers[
         "X-Request-ID"
     ].startswith("req_")
+
 
 
 def test_oversized_request_id_is_replaced(
@@ -295,12 +343,14 @@ def test_oversized_request_id_is_replaced(
 ):
     oversized_request_id = "x" * 500
 
+
     response = client.get(
         "/ping",
         headers={
             "X-Request-ID": oversized_request_id
         },
     )
+
 
     assert response.status_code == 200
     assert (
@@ -312,6 +362,7 @@ def test_oversized_request_id_is_replaced(
     ].startswith("req_")
 
 
+
 def test_request_id_with_control_characters_is_replaced(
     client: TestClient,
 ):
@@ -319,12 +370,14 @@ def test_request_id_with_control_characters_is_replaced(
         "request\x00id\x1fwith\x7fcontrols"
     )
 
+
     response = client.get(
         "/ping",
         headers={
             "X-Request-ID": unsafe_request_id
         },
     )
+
 
     assert response.status_code == 200
     assert (
@@ -336,12 +389,14 @@ def test_request_id_with_control_characters_is_replaced(
     ].startswith("req_")
 
 
+
 def test_request_id_with_newlines_is_replaced(
     client: TestClient,
 ):
     unsafe_request_id = (
         "request\nid\r\nwith\rnewlines"
     )
+
 
     response = client.get(
         "/ping",
@@ -350,10 +405,12 @@ def test_request_id_with_newlines_is_replaced(
         },
     )
 
+
     assert response.status_code == 200
     assert response.headers[
         "X-Request-ID"
     ].startswith("req_")
+
 
 
 # ---------------------------------------------------------------------------
@@ -361,10 +418,12 @@ def test_request_id_with_newlines_is_replaced(
 # ---------------------------------------------------------------------------
 
 
+
 def test_process_time_header_is_present(
     client: TestClient,
 ):
     response = client.get("/ping")
+
 
     assert response.status_code == 200
     assert (
@@ -372,11 +431,14 @@ def test_process_time_header_is_present(
         in response.headers
     )
 
+
     process_time = float(
         response.headers["X-Process-Time"]
     )
 
+
     assert process_time >= 0
+
 
 
 def test_process_time_is_finite(
@@ -384,12 +446,15 @@ def test_process_time_is_finite(
 ):
     response = client.get("/ping")
 
+
     process_time = float(
         response.headers["X-Process-Time"]
     )
 
+
     assert process_time == process_time
     assert process_time != float("inf")
+
 
 
 def test_process_time_is_numeric(
@@ -397,11 +462,14 @@ def test_process_time_is_numeric(
 ):
     response = client.get("/ping")
 
+
     process_time = response.headers[
         "X-Process-Time"
     ]
 
+
     assert float(process_time) >= 0
+
 
 
 def test_process_time_is_present_on_slow_response(
@@ -409,23 +477,28 @@ def test_process_time_is_present_on_slow_response(
 ):
     response = client.get("/slow")
 
+
     assert response.status_code == 200
     assert (
         "X-Process-Time"
         in response.headers
     )
 
+
     process_time = float(
         response.headers["X-Process-Time"]
     )
 
+
     assert process_time > 0
+
 
 
 def test_process_time_is_present_on_error_response(
     client: TestClient,
 ):
     response = client.get("/error")
+
 
     assert response.status_code >= 400
     assert (
@@ -434,15 +507,18 @@ def test_process_time_is_present_on_error_response(
     )
 
 
+
 # ---------------------------------------------------------------------------
 # Security headers
 # ---------------------------------------------------------------------------
+
 
 
 def test_security_headers_are_added(
     client: TestClient,
 ):
     response = client.get("/ping")
+
 
     assert response.status_code == 200
     assert (
@@ -461,10 +537,12 @@ def test_security_headers_are_added(
     )
 
 
+
 def test_security_headers_are_added_to_errors(
     client: TestClient,
 ):
     response = client.get("/error")
+
 
     assert response.status_code >= 400
     assert (
@@ -489,6 +567,7 @@ def test_security_headers_are_added_to_errors(
         "X-Process-Time"
         in response.headers
     )
+
 
 
 def test_security_headers_are_added_to_post_requests(
@@ -499,6 +578,7 @@ def test_security_headers_are_added_to_post_requests(
         json={"value": 1},
     )
 
+
     assert response.status_code == 200
     assert (
         response.headers[
@@ -516,12 +596,14 @@ def test_security_headers_are_added_to_post_requests(
     )
 
 
+
 def test_security_headers_are_added_to_validation_errors(
     client: TestClient,
 ):
     response = client.get(
         "/validation-error"
     )
+
 
     assert response.status_code >= 400
     assert (
@@ -540,9 +622,11 @@ def test_security_headers_are_added_to_validation_errors(
     )
 
 
+
 # ---------------------------------------------------------------------------
 # Middleware integration
 # ---------------------------------------------------------------------------
+
 
 
 def test_middleware_does_not_break_normal_responses(
@@ -550,10 +634,12 @@ def test_middleware_does_not_break_normal_responses(
 ):
     response = client.get("/ping")
 
+
     assert response.status_code == 200
     assert response.json() == {
         "status": "ok"
     }
+
 
 
 def test_middleware_adds_headers_to_all_routes(
@@ -564,6 +650,7 @@ def test_middleware_adds_headers_to_all_routes(
         "/echo-request-id"
     )
 
+
     assert (
         "X-Request-ID"
         in ping_response.headers
@@ -573,6 +660,7 @@ def test_middleware_adds_headers_to_all_routes(
         in echo_response.headers
     )
 
+
     assert (
         ping_response.headers[
             "X-Request-ID"
@@ -581,6 +669,7 @@ def test_middleware_adds_headers_to_all_routes(
             "X-Request-ID"
         ]
     )
+
 
 
 def test_middleware_preserves_request_body(
@@ -594,13 +683,16 @@ def test_middleware_preserves_request_body(
         ],
     }
 
+
     response = client.post(
         "/echo-json",
         json=payload,
     )
 
+
     assert response.status_code == 200
     assert response.json()["received"] == payload
+
 
 
 def test_middleware_adds_request_id_to_post_response(
@@ -614,6 +706,7 @@ def test_middleware_adds_request_id_to_post_response(
         },
     )
 
+
     assert response.status_code == 200
     assert (
         response.json()["request_id"]
@@ -625,14 +718,18 @@ def test_middleware_adds_request_id_to_post_response(
     )
 
 
+
 def test_error_response_does_not_leak_internal_details(
     client: TestClient,
 ):
     response = client.get("/error")
 
+
     assert response.status_code >= 400
 
+
     response_text = response.text.lower()
+
 
     assert (
         "unexpected internal error"
@@ -642,6 +739,7 @@ def test_error_response_does_not_leak_internal_details(
     assert "runtimeerror" not in response_text
 
 
+
 def test_validation_error_response_does_not_leak_internal_details(
     client: TestClient,
 ):
@@ -649,13 +747,17 @@ def test_validation_error_response_does_not_leak_internal_details(
         "/validation-error"
     )
 
+
     assert response.status_code >= 400
 
+
     response_text = response.text.lower()
+
 
     assert "invalid input" not in response_text
     assert "traceback" not in response_text
     assert "valueerror" not in response_text
+
 
 
 def test_middleware_handles_multiple_requests(
@@ -663,6 +765,7 @@ def test_middleware_handles_multiple_requests(
 ):
     for _ in range(5):
         response = client.get("/ping")
+
 
         assert response.status_code == 200
         assert (
@@ -681,14 +784,12 @@ def test_middleware_handles_multiple_requests(
         )
 
 
+
 def test_middleware_preserves_response_json_on_error(
     client: TestClient,
 ):
     response = client.get("/error")
-
     assert response.status_code >= 400
-
     response_json = response.json()
-
     assert isinstance(response_json, dict)
     assert "detail" in response_json

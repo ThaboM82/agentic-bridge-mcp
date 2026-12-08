@@ -1,5 +1,6 @@
-"""
+﻿"""
 Audit-event, retention-policy, export, and integrity database models.
+
 
 These models provide an immutable, tenant-scoped audit trail for security and
 compliance. They capture actor, request, resource, outcome, and metadata for
@@ -7,11 +8,14 @@ significant actions, along with retention rules, export jobs, and hash-chain
 integrity records.
 """
 
+
 from __future__ import annotations
+
 
 import uuid
 from datetime import datetime
 from typing import Any
+
 
 from sqlalchemy import (
     Boolean,
@@ -24,13 +28,14 @@ from sqlalchemy import (
     UniqueConstraint,
     func,
 )
-from sqlalchemy.dialects.postgresql import JSONB
+from app.models.base import JSONB
 from sqlalchemy.dialects.postgresql import UUID as PGUUID
 from sqlalchemy.orm import (
     Mapped,
     mapped_column,
     relationship,
 )
+
 
 from app.core.database import Base
 from app.models.base import (
@@ -40,20 +45,25 @@ from app.models.base import (
 )
 
 
+
 class AuditEvent(UUIDPrimaryKeyMixin, Base):
     """
     Immutable tenant audit event.
+
 
     Each event records who performed an action, against which resource, from
     which request, with what outcome, and when it occurred. Audit records
     should be appended only; application APIs must not update or delete them.
     """
 
+
     __tablename__ = "audit_events"
+
 
     # -------------------------------------------------------------------------
     # Identity and context
     # -------------------------------------------------------------------------
+
 
     tenant_id: Mapped[uuid.UUID] = mapped_column(
         PGUUID(as_uuid=True),
@@ -61,11 +71,13 @@ class AuditEvent(UUIDPrimaryKeyMixin, Base):
         index=True,
     )
 
+
     event_type: Mapped[str] = mapped_column(
         String(100),
         nullable=False,
         index=True,
     )
+
 
     actor_id: Mapped[uuid.UUID | None] = mapped_column(
         PGUUID(as_uuid=True),
@@ -73,31 +85,36 @@ class AuditEvent(UUIDPrimaryKeyMixin, Base):
         index=True,
     )
 
+
     actor_type: Mapped[str | None] = mapped_column(
         String(50),
         nullable=True,
         index=True,
     )
 
+
     actor_ip: Mapped[str | None] = mapped_column(
         String(64),
         nullable=True,
     )
+
 
     user_agent: Mapped[str | None] = mapped_column(
         String(500),
         nullable=True,
     )
 
+
     # -------------------------------------------------------------------------
     # Request correlation
     # -------------------------------------------------------------------------
 
+
     request_id: Mapped[uuid.UUID | None] = mapped_column(
         PGUUID(as_uuid=True),
         nullable=True,
-        index=True,
     )
+
 
     correlation_id: Mapped[uuid.UUID | None] = mapped_column(
         PGUUID(as_uuid=True),
@@ -105,9 +122,11 @@ class AuditEvent(UUIDPrimaryKeyMixin, Base):
         index=True,
     )
 
+
     # -------------------------------------------------------------------------
     # Resource and workflow context
     # -------------------------------------------------------------------------
+
 
     execution_id: Mapped[uuid.UUID | None] = mapped_column(
         PGUUID(as_uuid=True),
@@ -115,11 +134,13 @@ class AuditEvent(UUIDPrimaryKeyMixin, Base):
         index=True,
     )
 
+
     resource_type: Mapped[str | None] = mapped_column(
         String(100),
         nullable=True,
         index=True,
     )
+
 
     resource_id: Mapped[uuid.UUID | None] = mapped_column(
         PGUUID(as_uuid=True),
@@ -127,11 +148,13 @@ class AuditEvent(UUIDPrimaryKeyMixin, Base):
         index=True,
     )
 
+
     action: Mapped[str | None] = mapped_column(
         String(100),
         nullable=True,
         index=True,
     )
+
 
     outcome: Mapped[str | None] = mapped_column(
         String(100),
@@ -139,14 +162,17 @@ class AuditEvent(UUIDPrimaryKeyMixin, Base):
         index=True,
     )
 
+
     # -------------------------------------------------------------------------
     # Structured details
     # -------------------------------------------------------------------------
+
 
     description: Mapped[str | None] = mapped_column(
         Text,
         nullable=True,
     )
+
 
     metadata_json: Mapped[dict[str, Any]] = mapped_column(
         "metadata",
@@ -155,9 +181,11 @@ class AuditEvent(UUIDPrimaryKeyMixin, Base):
         nullable=False,
     )
 
+
     # -------------------------------------------------------------------------
     # Integrity and retention
     # -------------------------------------------------------------------------
+
 
     event_hash: Mapped[str | None] = mapped_column(
         String(128),
@@ -165,11 +193,13 @@ class AuditEvent(UUIDPrimaryKeyMixin, Base):
         index=True,
     )
 
+
     previous_event_hash: Mapped[str | None] = mapped_column(
         String(128),
         nullable=True,
         index=True,
     )
+
 
     retention_expires_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True),
@@ -177,9 +207,11 @@ class AuditEvent(UUIDPrimaryKeyMixin, Base):
         index=True,
     )
 
+
     # -------------------------------------------------------------------------
     # Timestamp
     # -------------------------------------------------------------------------
+
 
     occurred_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
@@ -188,9 +220,11 @@ class AuditEvent(UUIDPrimaryKeyMixin, Base):
         index=True,
     )
 
+
     # -------------------------------------------------------------------------
     # Relationships
     # -------------------------------------------------------------------------
+
 
     exports = relationship(
         "AuditExportJob",
@@ -200,9 +234,11 @@ class AuditEvent(UUIDPrimaryKeyMixin, Base):
         lazy="selectin",
     )
 
+
     # -------------------------------------------------------------------------
     # Indexes
     # -------------------------------------------------------------------------
+
 
     __table_args__ = (
         Index(
@@ -242,9 +278,11 @@ class AuditEvent(UUIDPrimaryKeyMixin, Base):
         ),
     )
 
+
     # -------------------------------------------------------------------------
     # Domain helpers
     # -------------------------------------------------------------------------
+
 
     @property
     def is_expired(self) -> bool:
@@ -252,12 +290,14 @@ class AuditEvent(UUIDPrimaryKeyMixin, Base):
         if self.retention_expires_at is None:
             return False
 
+
         return (
             datetime.now(
                 self.retention_expires_at.tzinfo
             )
             > self.retention_expires_at
         )
+
 
     def to_log_context(self) -> dict[str, Any]:
         """Return a structured dictionary for logging."""
@@ -291,6 +331,7 @@ class AuditEvent(UUIDPrimaryKeyMixin, Base):
             "occurred_at": self.occurred_at.isoformat(),
         }
 
+
     def __repr__(self) -> str:
         """Return a concise representation of the audit event."""
         return (
@@ -301,15 +342,19 @@ class AuditEvent(UUIDPrimaryKeyMixin, Base):
         )
 
 
+
 class AuditRetentionPolicy(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     """
     Retention policy for audit events.
+
 
     A policy may be global when `tenant_id` is null, or tenant-specific when a
     tenant is specified. It can target all event types or a single event type.
     """
 
+
     __tablename__ = "audit_retention_policies"
+
 
     tenant_id: Mapped[uuid.UUID | None] = mapped_column(
         PGUUID(as_uuid=True),
@@ -317,11 +362,13 @@ class AuditRetentionPolicy(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         index=True,
     )
 
+
     event_type: Mapped[str | None] = mapped_column(
         String(100),
         nullable=True,
         index=True,
     )
+
 
     retention_days: Mapped[int] = mapped_column(
         Integer,
@@ -329,16 +376,19 @@ class AuditRetentionPolicy(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         nullable=False,
     )
 
+
     archive_before_delete: Mapped[bool] = mapped_column(
         Boolean,
         default=True,
         nullable=False,
     )
 
+
     archive_storage_key: Mapped[str | None] = mapped_column(
         String(1_000),
         nullable=True,
     )
+
 
     is_active: Mapped[bool] = mapped_column(
         Boolean,
@@ -347,12 +397,14 @@ class AuditRetentionPolicy(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         index=True,
     )
 
+
     policy_metadata: Mapped[dict[str, Any]] = mapped_column(
         "metadata",
         JSONB,
         default=dict,
         nullable=False,
     )
+
 
     __table_args__ = (
         UniqueConstraint(
@@ -366,6 +418,7 @@ class AuditRetentionPolicy(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         ),
     )
 
+
     def __repr__(self) -> str:
         """Return a concise representation of the retention policy."""
         return (
@@ -376,15 +429,19 @@ class AuditRetentionPolicy(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         )
 
 
+
 class AuditExportJob(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     """
     ORM model representing an asynchronous audit-event export job.
+
 
     Export jobs allow compliance teams to request filtered audit archives
     without blocking API requests.
     """
 
+
     __tablename__ = "audit_export_jobs"
+
 
     tenant_id: Mapped[uuid.UUID] = mapped_column(
         PGUUID(as_uuid=True),
@@ -392,11 +449,13 @@ class AuditExportJob(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         index=True,
     )
 
+
     requested_by: Mapped[uuid.UUID | None] = mapped_column(
         PGUUID(as_uuid=True),
         nullable=True,
         index=True,
     )
+
 
     source_event_id: Mapped[uuid.UUID | None] = mapped_column(
         PGUUID(as_uuid=True),
@@ -408,12 +467,14 @@ class AuditExportJob(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         index=True,
     )
 
+
     export_format: Mapped[str] = mapped_column(
         String(20),
         default="csv",
         nullable=False,
         index=True,
     )
+
 
     status: Mapped[str] = mapped_column(
         String(50),
@@ -422,21 +483,25 @@ class AuditExportJob(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         index=True,
     )
 
+
     event_type: Mapped[str | None] = mapped_column(
         String(100),
         nullable=True,
         index=True,
     )
 
+
     start_date: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True),
         nullable=True,
     )
 
+
     end_date: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True),
         nullable=True,
     )
+
 
     record_count: Mapped[int] = mapped_column(
         Integer,
@@ -444,20 +509,24 @@ class AuditExportJob(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         nullable=False,
     )
 
+
     storage_key: Mapped[str | None] = mapped_column(
         String(1_000),
         nullable=True,
     )
+
 
     checksum: Mapped[str | None] = mapped_column(
         String(256),
         nullable=True,
     )
 
+
     error_message: Mapped[str | None] = mapped_column(
         Text,
         nullable=True,
     )
+
 
     expires_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True),
@@ -465,10 +534,12 @@ class AuditExportJob(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         index=True,
     )
 
+
     completed_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True),
         nullable=True,
     )
+
 
     export_metadata: Mapped[dict[str, Any]] = mapped_column(
         "metadata",
@@ -477,11 +548,13 @@ class AuditExportJob(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         nullable=False,
     )
 
+
     source_event = relationship(
         "AuditEvent",
         back_populates="exports",
         foreign_keys=[source_event_id],
     )
+
 
     __table_args__ = (
         Index(
@@ -496,6 +569,7 @@ class AuditExportJob(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         ),
     )
 
+
     @property
     def is_terminal(self) -> bool:
         """Return whether the export job has reached a terminal state."""
@@ -506,6 +580,7 @@ class AuditExportJob(UUIDPrimaryKeyMixin, TimestampMixin, Base):
             "cancelled",
         }
 
+
     def __repr__(self) -> str:
         """Return a concise representation of the export job."""
         return (
@@ -515,15 +590,19 @@ class AuditExportJob(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         )
 
 
+
 class AuditIntegrityCheckpoint(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     """
     ORM model representing a periodic audit-trail integrity checkpoint.
+
 
     Checkpoints store a rolling hash over a sequence of audit events, enabling
     detection of tampering or gaps in the audit trail.
     """
 
+
     __tablename__ = "audit_integrity_checkpoints"
+
 
     tenant_id: Mapped[uuid.UUID] = mapped_column(
         PGUUID(as_uuid=True),
@@ -531,11 +610,13 @@ class AuditIntegrityCheckpoint(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         index=True,
     )
 
+
     checkpoint_hash: Mapped[str] = mapped_column(
         String(128),
         nullable=False,
         unique=True,
     )
+
 
     previous_checkpoint_hash: Mapped[str | None] = mapped_column(
         String(128),
@@ -543,11 +624,13 @@ class AuditIntegrityCheckpoint(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         index=True,
     )
 
+
     first_event_id: Mapped[uuid.UUID | None] = mapped_column(
         PGUUID(as_uuid=True),
         nullable=True,
         index=True,
     )
+
 
     last_event_id: Mapped[uuid.UUID | None] = mapped_column(
         PGUUID(as_uuid=True),
@@ -555,11 +638,13 @@ class AuditIntegrityCheckpoint(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         index=True,
     )
 
+
     event_count: Mapped[int] = mapped_column(
         Integer,
         default=0,
         nullable=False,
     )
+
 
     checkpointed_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
@@ -568,12 +653,14 @@ class AuditIntegrityCheckpoint(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         index=True,
     )
 
+
     checkpoint_metadata: Mapped[dict[str, Any]] = mapped_column(
         "metadata",
         JSONB,
         default=dict,
         nullable=False,
     )
+
 
     __table_args__ = (
         Index(
@@ -583,6 +670,7 @@ class AuditIntegrityCheckpoint(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         ),
     )
 
+
     def __repr__(self) -> str:
         """Return a concise representation of the integrity checkpoint."""
         return (
@@ -590,6 +678,7 @@ class AuditIntegrityCheckpoint(UUIDPrimaryKeyMixin, TimestampMixin, Base):
             f"tenant_id={self.tenant_id} "
             f"event_count={self.event_count}>"
         )
+
 
 
 __all__ = [

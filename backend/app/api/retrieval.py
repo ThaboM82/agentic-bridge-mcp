@@ -12,7 +12,7 @@ from __future__ import annotations
 import logging
 import time
 from datetime import datetime
-from typing import Annotated, Any, List
+from typing import Annotated, Any
 from uuid import UUID
 
 from fastapi import (
@@ -29,28 +29,23 @@ from pydantic import (
 )
 
 from app.api.dependencies import (
-    CurrentPrincipal,
     DatabaseSession,
     Pagination,
     require_scoped_access,
 )
-from app.api.pagination import (
-    build_paginated_response,
-)
+from app.api.pagination import build_paginated_response
 from app.core.exceptions import ValidationError
-from app.repositories.document_repository import (
-    DocumentRepository,
-)
 from app.repositories.audit_log_repository import (
     AuditLogRepository,
 )
-from app.services.retrieval_service import (
-    retrieval_service,
+from app.repositories.document_repository import (
+    DocumentRepository,
 )
+from app.services.retrieval_service import retrieval_service
 
 
 logger = logging.getLogger(
-    "agentic_bridge.api.retrieval"
+    "agentic_bridge.api.retrieval",
 )
 
 
@@ -71,38 +66,51 @@ class RetrievalQueryRequest(BaseModel):
     query: str = Field(
         min_length=1,
         max_length=2_000,
-        description="Natural-language query to retrieve relevant knowledge.",
+        description=(
+            "Natural-language query to retrieve relevant knowledge."
+        ),
     )
+
     top_k: int = Field(
         default=5,
         ge=1,
         le=50,
         description="Maximum number of results to return.",
     )
+
     document_type: str | None = Field(
         default=None,
         max_length=100,
         description="Optional document-type filter.",
     )
+
     source: str | None = Field(
         default=None,
         max_length=200,
         description="Optional document-source filter.",
     )
+
     created_after: datetime | None = Field(
         default=None,
-        description="Only include documents created on or after this time.",
+        description=(
+            "Only include documents created on or after this time."
+        ),
     )
+
     created_before: datetime | None = Field(
         default=None,
-        description="Only include documents created on or before this time.",
+        description=(
+            "Only include documents created on or before this time."
+        ),
     )
+
     minimum_score: float = Field(
         default=0.0,
         ge=0.0,
         le=1.0,
         description="Minimum normalized relevance score.",
     )
+
     metadata_filters: dict[str, Any] = Field(
         default_factory=dict,
         description="Optional structured metadata filters.",
@@ -110,7 +118,7 @@ class RetrievalQueryRequest(BaseModel):
 
 
 class HybridRetrievalQueryRequest(
-    RetrievalQueryRequest
+    RetrievalQueryRequest,
 ):
     """Request for hybrid semantic and keyword retrieval."""
 
@@ -118,13 +126,18 @@ class HybridRetrievalQueryRequest(
         default=0.3,
         ge=0.0,
         le=1.0,
-        description="Relative weight applied to keyword matches.",
+        description=(
+            "Relative weight applied to keyword matches."
+        ),
     )
+
     semantic_weight: float = Field(
         default=0.7,
         ge=0.0,
         le=1.0,
-        description="Relative weight applied to vector similarity.",
+        description=(
+            "Relative weight applied to vector similarity."
+        ),
     )
 
 
@@ -139,7 +152,7 @@ class RetrievalResultItem(BaseModel):
     document_type: str | None = None
     source: str | None = None
     metadata: dict[str, Any] = Field(
-        default_factory=dict
+        default_factory=dict,
     )
 
 
@@ -181,8 +194,8 @@ async def semantic_retrieval(
         object,
         Depends(
             require_scoped_access(
-                "retrieval:read"
-            )
+                "retrieval:read",
+            ),
         ),
     ],
     db: DatabaseSession,
@@ -192,18 +205,16 @@ async def semantic_retrieval(
     started_at = time.perf_counter()
 
     try:
-        raw_results = (
-            await retrieval_service.semantic_search(
-                db,
-                tenant_id=principal.tenant_id,
-                query=payload.query,
-                top_k=payload.top_k,
-                document_type=payload.document_type,
-                source=payload.source,
-                created_after=payload.created_after,
-                created_before=payload.created_before,
-                metadata_filters=payload.metadata_filters,
-            )
+        raw_results = await retrieval_service.semantic_search(
+            db,
+            tenant_id=principal.tenant_id,
+            query=payload.query,
+            top_k=payload.top_k,
+            document_type=payload.document_type,
+            source=payload.source,
+            created_after=payload.created_after,
+            created_before=payload.created_before,
+            metadata_filters=payload.metadata_filters,
         )
     except ValidationError as exc:
         await db.rollback()
@@ -219,13 +230,13 @@ async def semantic_retrieval(
             "Semantic retrieval failed.",
             extra={
                 "tenant_id": str(
-                    principal.tenant_id
+                    principal.tenant_id,
                 ),
                 "user_id": str(
-                    principal.user_id
+                    principal.user_id,
                 ),
                 "request_id": request.headers.get(
-                    "X-Request-ID"
+                    "X-Request-ID",
                 ),
                 "query": payload.query,
             },
@@ -251,8 +262,7 @@ async def semantic_retrieval(
             metadata=result.metadata,
         )
         for result in raw_results
-        if result.score
-        >= payload.minimum_score
+        if result.score >= payload.minimum_score
     ]
 
     elapsed_ms = round(
@@ -274,9 +284,7 @@ async def semantic_retrieval(
         outcome="completed",
         metadata={
             "query": payload.query,
-            "result_count": len(
-                results
-            ),
+            "result_count": len(results),
             "elapsed_ms": elapsed_ms,
         },
     )
@@ -287,14 +295,12 @@ async def semantic_retrieval(
         "Semantic retrieval completed.",
         extra={
             "tenant_id": str(
-                principal.tenant_id
+                principal.tenant_id,
             ),
             "user_id": str(
-                principal.user_id
+                principal.user_id,
             ),
-            "result_count": len(
-                results
-            ),
+            "result_count": len(results),
             "elapsed_ms": elapsed_ms,
         },
     )
@@ -302,9 +308,7 @@ async def semantic_retrieval(
     return RetrievalResponse(
         query=payload.query,
         results=results,
-        total_results=len(
-            results
-        ),
+        total_results=len(results),
         retrieval_mode="semantic",
         elapsed_ms=elapsed_ms,
     )
@@ -331,8 +335,8 @@ async def hybrid_retrieval(
         object,
         Depends(
             require_scoped_access(
-                "retrieval:read"
-            )
+                "retrieval:read",
+            ),
         ),
     ],
     db: DatabaseSession,
@@ -356,20 +360,18 @@ async def hybrid_retrieval(
         )
 
     try:
-        raw_results = (
-            await retrieval_service.hybrid_search(
-                db,
-                tenant_id=principal.tenant_id,
-                query=payload.query,
-                top_k=payload.top_k,
-                keyword_weight=payload.keyword_weight,
-                semantic_weight=payload.semantic_weight,
-                document_type=payload.document_type,
-                source=payload.source,
-                created_after=payload.created_after,
-                created_before=payload.created_before,
-                metadata_filters=payload.metadata_filters,
-            )
+        raw_results = await retrieval_service.hybrid_search(
+            db,
+            tenant_id=principal.tenant_id,
+            query=payload.query,
+            top_k=payload.top_k,
+            keyword_weight=payload.keyword_weight,
+            semantic_weight=payload.semantic_weight,
+            document_type=payload.document_type,
+            source=payload.source,
+            created_after=payload.created_after,
+            created_before=payload.created_before,
+            metadata_filters=payload.metadata_filters,
         )
     except ValidationError as exc:
         await db.rollback()
@@ -385,13 +387,13 @@ async def hybrid_retrieval(
             "Hybrid retrieval failed.",
             extra={
                 "tenant_id": str(
-                    principal.tenant_id
+                    principal.tenant_id,
                 ),
                 "user_id": str(
-                    principal.user_id
+                    principal.user_id,
                 ),
                 "request_id": request.headers.get(
-                    "X-Request-ID"
+                    "X-Request-ID",
                 ),
                 "query": payload.query,
             },
@@ -416,8 +418,7 @@ async def hybrid_retrieval(
             metadata=result.metadata,
         )
         for result in raw_results
-        if result.score
-        >= payload.minimum_score
+        if result.score >= payload.minimum_score
     ]
 
     elapsed_ms = round(
@@ -439,9 +440,7 @@ async def hybrid_retrieval(
         outcome="completed",
         metadata={
             "query": payload.query,
-            "result_count": len(
-                results
-            ),
+            "result_count": len(results),
             "keyword_weight": payload.keyword_weight,
             "semantic_weight": payload.semantic_weight,
             "elapsed_ms": elapsed_ms,
@@ -454,14 +453,12 @@ async def hybrid_retrieval(
         "Hybrid retrieval completed.",
         extra={
             "tenant_id": str(
-                principal.tenant_id
+                principal.tenant_id,
             ),
             "user_id": str(
-                principal.user_id
+                principal.user_id,
             ),
-            "result_count": len(
-                results
-            ),
+            "result_count": len(results),
             "elapsed_ms": elapsed_ms,
         },
     )
@@ -469,9 +466,7 @@ async def hybrid_retrieval(
     return RetrievalResponse(
         query=payload.query,
         results=results,
-        total_results=len(
-            results
-        ),
+        total_results=len(results),
         retrieval_mode="hybrid",
         elapsed_ms=elapsed_ms,
     )
@@ -494,8 +489,8 @@ async def list_retrievable_documents(
         object,
         Depends(
             require_scoped_access(
-                "retrieval:read"
-            )
+                "retrieval:read",
+            ),
         ),
     ],
     db: DatabaseSession,
@@ -505,13 +500,6 @@ async def list_retrievable_documents(
         Query(
             max_length=100,
             description="Filter by document type.",
-        ),
-    ] = None,
-    source: Annotated[
-        str | None,
-        Query(
-            max_length=200,
-            description="Filter by document source.",
         ),
     ] = None,
     search: Annotated[
@@ -530,7 +518,6 @@ async def list_retrievable_documents(
             skip=pagination.skip,
             limit=pagination.limit,
             document_type_filter=document_type,
-            source_filter=source,
             search_term=search,
         )
     )
@@ -558,20 +545,18 @@ async def list_document_chunks(
         object,
         Depends(
             require_scoped_access(
-                "retrieval:read"
-            )
+                "retrieval:read",
+            ),
         ),
     ],
     db: DatabaseSession,
     pagination: Pagination,
 ):
     """List retrieval chunks associated with a document."""
-    document = (
-        await DocumentRepository.get_by_id(
-            db,
-            record_id=document_id,
-            tenant_id=principal.tenant_id,
-        )
+    document = await DocumentRepository.get_by_id(
+        db,
+        record_id=document_id,
+        tenant_id=principal.tenant_id,
     )
 
     if not document:
@@ -620,8 +605,8 @@ async def preview_retrieval(
         object,
         Depends(
             require_scoped_access(
-                "retrieval:read"
-            )
+                "retrieval:read",
+            ),
         ),
     ],
     db: DatabaseSession,
@@ -630,18 +615,16 @@ async def preview_retrieval(
     started_at = time.perf_counter()
 
     try:
-        raw_results = (
-            await retrieval_service.semantic_search(
-                db,
-                tenant_id=principal.tenant_id,
-                query=payload.query,
-                top_k=payload.top_k,
-                document_type=payload.document_type,
-                source=payload.source,
-                created_after=payload.created_after,
-                created_before=payload.created_before,
-                metadata_filters=payload.metadata_filters,
-            )
+        raw_results = await retrieval_service.semantic_search(
+            db,
+            tenant_id=principal.tenant_id,
+            query=payload.query,
+            top_k=payload.top_k,
+            document_type=payload.document_type,
+            source=payload.source,
+            created_after=payload.created_after,
+            created_before=payload.created_before,
+            metadata_filters=payload.metadata_filters,
         )
     except ValidationError as exc:
         await db.rollback()
@@ -663,8 +646,7 @@ async def preview_retrieval(
             metadata=result.metadata,
         )
         for result in raw_results
-        if result.score
-        >= payload.minimum_score
+        if result.score >= payload.minimum_score
     ]
 
     elapsed_ms = round(
@@ -681,9 +663,7 @@ async def preview_retrieval(
     return RetrievalResponse(
         query=payload.query,
         results=results,
-        total_results=len(
-            results
-        ),
+        total_results=len(results),
         retrieval_mode="preview",
         elapsed_ms=elapsed_ms,
     )
@@ -704,8 +684,8 @@ async def get_retrieval_suggestions(
         object,
         Depends(
             require_scoped_access(
-                "retrieval:read"
-            )
+                "retrieval:read",
+            ),
         ),
     ],
     db: DatabaseSession,
@@ -714,7 +694,9 @@ async def get_retrieval_suggestions(
         Query(
             min_length=1,
             max_length=200,
-            description="Partial query used to generate suggestions.",
+            description=(
+                "Partial query used to generate suggestions."
+            ),
         ),
     ],
     limit: Annotated[
@@ -722,19 +704,19 @@ async def get_retrieval_suggestions(
         Query(
             ge=1,
             le=20,
-            description="Maximum number of suggestions to return.",
+            description=(
+                "Maximum number of suggestions to return."
+            ),
         ),
     ] = 5,
 ) -> RetrievalSuggestionResponse:
     """Return tenant-scoped retrieval query suggestions."""
     try:
-        suggestions = (
-            await retrieval_service.suggest_queries(
-                db,
-                tenant_id=principal.tenant_id,
-                query=query,
-                limit=limit,
-            )
+        suggestions = await retrieval_service.suggest_queries(
+            db,
+            tenant_id=principal.tenant_id,
+            query=query,
+            limit=limit,
         )
     except ValidationError as exc:
         await db.rollback()

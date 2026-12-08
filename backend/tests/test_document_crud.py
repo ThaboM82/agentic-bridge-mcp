@@ -1,16 +1,21 @@
-﻿"""
+"""
 Comprehensive tests for document CRUD normalization and validation helpers.
+
 
 These tests cover document types and statuses, tag normalization, search-term
 handling, whitespace normalization, case-insensitive deduplication, length and
 count limits, and fail-closed validation behavior.
 """
 
+
 from __future__ import annotations
+
 
 import asyncio
 
+
 import pytest
+
 
 from app.core.enums import (
     DocumentStatus,
@@ -25,9 +30,11 @@ from app.crud.document_crud import (
 )
 
 
+
 # ---------------------------------------------------------------------------
 # Document-type normalization
 # ---------------------------------------------------------------------------
+
 
 
 def test_normalize_document_type():
@@ -41,6 +48,7 @@ def test_normalize_document_type():
         _normalize_document_type(None)
         is None
     )
+
 
 
 @pytest.mark.parametrize(
@@ -96,6 +104,7 @@ def test_normalize_document_type_accepts_supported_types(
     )
 
 
+
 @pytest.mark.parametrize(
     "invalid_document_type",
     [
@@ -119,6 +128,7 @@ def test_invalid_document_type(
         )
 
 
+
 def test_normalize_document_type_none_returns_none():
     assert (
         _normalize_document_type(None)
@@ -126,9 +136,11 @@ def test_normalize_document_type_none_returns_none():
     )
 
 
+
 # ---------------------------------------------------------------------------
 # Document-status normalization
 # ---------------------------------------------------------------------------
+
 
 
 def test_normalize_document_status():
@@ -142,6 +154,7 @@ def test_normalize_document_status():
         _normalize_document_status(None)
         is None
     )
+
 
 
 @pytest.mark.parametrize(
@@ -189,6 +202,7 @@ def test_normalize_document_status_accepts_supported_statuses(
     )
 
 
+
 @pytest.mark.parametrize(
     "invalid_document_status",
     [
@@ -213,6 +227,7 @@ def test_invalid_document_status(
         )
 
 
+
 def test_normalize_document_status_none_returns_none():
     assert (
         _normalize_document_status(None)
@@ -220,15 +235,18 @@ def test_normalize_document_status_none_returns_none():
     )
 
 
+
 # ---------------------------------------------------------------------------
 # Tag normalization
 # ---------------------------------------------------------------------------
+
 
 
 def test_normalize_tags():
     assert _normalize_tags(
         ["  API ", "api", "Design"]
     ) == ["api", "design"]
+
 
 
 def test_normalize_tags_preserves_order():
@@ -241,6 +259,7 @@ def test_normalize_tags_preserves_order():
     ]
 
 
+
 def test_normalize_tags_deduplicates_case_insensitively():
     assert _normalize_tags(
         [
@@ -251,6 +270,7 @@ def test_normalize_tags_deduplicates_case_insensitively():
             "DESIGN",
         ]
     ) == ["api", "design"]
+
 
 
 def test_normalize_tags_strips_whitespace():
@@ -267,18 +287,22 @@ def test_normalize_tags_strips_whitespace():
     ]
 
 
+
 def test_normalize_tags_removes_empty_values():
     assert _normalize_tags(
         ["", "   ", "api", None]
     ) == ["api"]
 
 
+
 def test_normalize_tags_handles_empty_list():
     assert _normalize_tags([]) == []
 
 
+
 def test_normalize_tags_handles_none():
     assert _normalize_tags(None) == []
+
 
 
 @pytest.mark.parametrize(
@@ -300,6 +324,7 @@ def test_normalize_tags_rejects_non_string_tags(
         _normalize_tags(invalid_tags)
 
 
+
 def test_invalid_tag_count():
     with pytest.raises(ValidationError):
         _normalize_tags(
@@ -310,16 +335,19 @@ def test_invalid_tag_count():
         )
 
 
+
 def test_tag_count_boundary_is_enforced():
     valid_tags = [
         f"tag-{index}"
         for index in range(20)
     ]
 
+
     assert (
         _normalize_tags(valid_tags)
         == valid_tags
     )
+
 
     with pytest.raises(ValidationError):
         _normalize_tags(
@@ -330,25 +358,31 @@ def test_tag_count_boundary_is_enforced():
         )
 
 
+
 def test_invalid_tag_length():
     with pytest.raises(ValidationError):
         _normalize_tags(["x" * 100])
 
 
+
 def test_tag_length_boundary_is_enforced():
     valid_tag = "x" * 50
+
 
     assert _normalize_tags(
         [valid_tag]
     ) == [valid_tag]
 
+
     with pytest.raises(ValidationError):
         _normalize_tags(["x" * 51])
+
 
 
 # ---------------------------------------------------------------------------
 # Search-term normalization
 # ---------------------------------------------------------------------------
+
 
 
 def test_normalize_search_term():
@@ -368,6 +402,7 @@ def test_normalize_search_term():
     )
 
 
+
 def test_normalize_search_term_collapses_internal_whitespace():
     assert (
         _normalize_search_term(
@@ -375,6 +410,7 @@ def test_normalize_search_term_collapses_internal_whitespace():
         )
         == "workflow execution status"
     )
+
 
 
 def test_normalize_search_term_handles_newlines_and_tabs():
@@ -386,11 +422,13 @@ def test_normalize_search_term_handles_newlines_and_tabs():
     )
 
 
+
 def test_normalize_search_term_handles_empty_string():
     assert (
         _normalize_search_term("")
         is None
     )
+
 
 
 @pytest.mark.parametrize(
@@ -415,6 +453,7 @@ def test_normalize_search_term_accepts_valid_terms(
     )
 
 
+
 def test_invalid_search_term():
     with pytest.raises(ValidationError):
         _normalize_search_term(
@@ -422,8 +461,10 @@ def test_invalid_search_term():
         )
 
 
+
 def test_search_term_length_boundary_is_enforced():
     valid_search_term = "x" * 200
+
 
     assert (
         _normalize_search_term(
@@ -432,20 +473,24 @@ def test_search_term_length_boundary_is_enforced():
         == valid_search_term
     )
 
+
     with pytest.raises(ValidationError):
         _normalize_search_term(
             "x" * 201
         )
 
 
+
 def test_normalize_search_term_rejects_non_string_values():
     with pytest.raises(ValidationError):
         _normalize_search_term(123)
+
 
     with pytest.raises(ValidationError):
         _normalize_search_term(
             ["workflow"]
         )
+
 
     with pytest.raises(ValidationError):
         _normalize_search_term(
@@ -453,9 +498,11 @@ def test_normalize_search_term_rejects_non_string_values():
         )
 
 
+
 # ---------------------------------------------------------------------------
 # Cross-field consistency
 # ---------------------------------------------------------------------------
+
 
 
 def test_document_type_and_status_normalization_are_independent():
@@ -470,6 +517,7 @@ def test_document_type_and_status_normalization_are_independent():
         )
     )
 
+
     assert (
         document_type
         == DocumentType.REQUIREMENTS
@@ -480,22 +528,23 @@ def test_document_type_and_status_normalization_are_independent():
     )
 
 
+
 def test_none_document_type_and_status_are_allowed():
     assert (
         _normalize_document_type(None)
         is None
     )
     assert (
-        _normalize_document_status(
-            None
-        )
+        _normalize_document_status(None)
         is None
     )
+
 
 
 # ---------------------------------------------------------------------------
 # Convenience runner
 # ---------------------------------------------------------------------------
+
 
 
 if __name__ == "__main__":

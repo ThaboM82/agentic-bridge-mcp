@@ -1,17 +1,22 @@
 ﻿"""
 Comprehensive tests for the workflow service.
 
+
 These tests cover synchronous execution, asynchronous job creation, execution
 status retrieval, streaming metadata, tenant isolation, payload validation,
 repository persistence, cancellation, and missing-workflow behavior.
 """
 
+
 from __future__ import annotations
+
 
 import asyncio
 from uuid import uuid4
 
+
 import pytest
+
 
 from app.core.enums import JobStatus, WorkflowStep
 from app.core.exceptions import ValidationError
@@ -22,9 +27,11 @@ from app.services.workflow_service import (
 )
 
 
+
 # ---------------------------------------------------------------------------
 # Test doubles
 # ---------------------------------------------------------------------------
+
 
 
 class FakeWorkflow:
@@ -38,14 +45,17 @@ class FakeWorkflow:
         }
 
 
+
 class FailingWorkflow:
     async def ainvoke(self, state):
         raise RuntimeError("Workflow execution failed")
 
 
+
 class SlowWorkflow:
     async def ainvoke(self, state):
         await asyncio.sleep(10)
+
 
         return {
             **state,
@@ -53,12 +63,15 @@ class SlowWorkflow:
         }
 
 
+
 class RecordingWorkflow:
     def __init__(self):
         self.invoked_states = []
 
+
     async def ainvoke(self, state):
         self.invoked_states.append(state)
+
 
         return {
             **state,
@@ -69,14 +82,17 @@ class RecordingWorkflow:
         }
 
 
+
 # ---------------------------------------------------------------------------
 # Fixtures
 # ---------------------------------------------------------------------------
 
 
+
 @pytest.fixture
 def repository():
     return InMemoryWorkflowRepository()
+
 
 
 @pytest.fixture
@@ -85,6 +101,7 @@ def service(repository):
         workflow=FakeWorkflow(),
         repository=repository,
     )
+
 
 
 @pytest.fixture
@@ -99,9 +116,11 @@ def valid_payload():
     }
 
 
+
 # ---------------------------------------------------------------------------
 # Synchronous execution
 # ---------------------------------------------------------------------------
+
 
 
 @pytest.mark.asyncio
@@ -111,6 +130,7 @@ async def test_execute_sync_returns_final_state():
         repository=InMemoryWorkflowRepository(),
     )
 
+
     payload = {
         "brief_id": "brief_123",
         "raw_brief_text": (
@@ -118,9 +138,11 @@ async def test_execute_sync_returns_final_state():
         ),
     }
 
+
     result = await service.execute_sync(
         payload
     )
+
 
     assert (
         result["brief_id"] == "brief_123"
@@ -134,6 +156,7 @@ async def test_execute_sync_returns_final_state():
     ] == ["User can reset password"]
 
 
+
 @pytest.mark.asyncio
 async def test_execute_sync_generates_execution_id(
     valid_payload,
@@ -143,14 +166,17 @@ async def test_execute_sync_generates_execution_id(
         repository=InMemoryWorkflowRepository(),
     )
 
+
     result = await service.execute_sync(
         valid_payload
     )
+
 
     assert result["execution_id"]
     assert result["execution_id"].startswith(
         "wf_"
     )
+
 
 
 @pytest.mark.asyncio
@@ -162,14 +188,17 @@ async def test_execute_sync_preserves_brief_text(
         repository=InMemoryWorkflowRepository(),
     )
 
+
     result = await service.execute_sync(
         valid_payload
     )
+
 
     assert (
         result["raw_brief_text"]
         == valid_payload["raw_brief_text"]
     )
+
 
 
 @pytest.mark.asyncio
@@ -181,9 +210,11 @@ async def test_execute_sync_preserves_tenant_context(
         repository=InMemoryWorkflowRepository(),
     )
 
+
     result = await service.execute_sync(
         valid_payload
     )
+
 
     assert (
         result["tenant_id"]
@@ -195,12 +226,14 @@ async def test_execute_sync_preserves_tenant_context(
     )
 
 
+
 @pytest.mark.asyncio
 async def test_execute_sync_rejects_missing_brief_id():
     service = WorkflowService(
         workflow=FakeWorkflow(),
         repository=InMemoryWorkflowRepository(),
     )
+
 
     with pytest.raises(ValidationError):
         await service.execute_sync(
@@ -212,12 +245,14 @@ async def test_execute_sync_rejects_missing_brief_id():
         )
 
 
+
 @pytest.mark.asyncio
 async def test_execute_sync_rejects_empty_brief_id():
     service = WorkflowService(
         workflow=FakeWorkflow(),
         repository=InMemoryWorkflowRepository(),
     )
+
 
     with pytest.raises(ValidationError):
         await service.execute_sync(
@@ -230,6 +265,7 @@ async def test_execute_sync_rejects_empty_brief_id():
         )
 
 
+
 @pytest.mark.asyncio
 async def test_execute_sync_rejects_missing_brief_text():
     service = WorkflowService(
@@ -237,10 +273,12 @@ async def test_execute_sync_rejects_missing_brief_text():
         repository=InMemoryWorkflowRepository(),
     )
 
+
     with pytest.raises(ValidationError):
         await service.execute_sync(
             {"brief_id": "brief_123"}
         )
+
 
 
 @pytest.mark.asyncio
@@ -249,6 +287,7 @@ async def test_execute_sync_rejects_empty_brief_text():
         workflow=FakeWorkflow(),
         repository=InMemoryWorkflowRepository(),
     )
+
 
     with pytest.raises(ValidationError):
         await service.execute_sync(
@@ -259,12 +298,14 @@ async def test_execute_sync_rejects_empty_brief_text():
         )
 
 
+
 @pytest.mark.asyncio
 async def test_execute_sync_rejects_whitespace_brief_text():
     service = WorkflowService(
         workflow=FakeWorkflow(),
         repository=InMemoryWorkflowRepository(),
     )
+
 
     with pytest.raises(ValidationError):
         await service.execute_sync(
@@ -273,6 +314,7 @@ async def test_execute_sync_rejects_whitespace_brief_text():
                 "raw_brief_text": "   ",
             }
         )
+
 
 
 @pytest.mark.asyncio
@@ -284,20 +326,25 @@ async def test_execute_sync_does_not_mutate_payload(
         repository=InMemoryWorkflowRepository(),
     )
 
+
     original_payload = {
         **valid_payload
     }
+
 
     await service.execute_sync(
         valid_payload
     )
 
+
     assert valid_payload == original_payload
+
 
 
 # ---------------------------------------------------------------------------
 # Asynchronous execution
 # ---------------------------------------------------------------------------
+
 
 
 @pytest.mark.asyncio
@@ -307,6 +354,7 @@ async def test_start_async_creates_queued_job():
         repository=InMemoryWorkflowRepository(),
     )
 
+
     payload = {
         "brief_id": "brief_456",
         "raw_brief_text": (
@@ -314,9 +362,11 @@ async def test_start_async_creates_queued_job():
         ),
     }
 
+
     result = await service.start_async(
         payload
     )
+
 
     assert result["status"] == "queued"
     assert (
@@ -330,6 +380,7 @@ async def test_start_async_creates_queued_job():
     )
 
 
+
 @pytest.mark.asyncio
 async def test_start_async_returns_execution_id(
     valid_payload,
@@ -339,14 +390,17 @@ async def test_start_async_returns_execution_id(
         repository=InMemoryWorkflowRepository(),
     )
 
+
     result = await service.start_async(
         valid_payload
     )
+
 
     assert result["execution_id"]
     assert result["execution_id"].startswith(
         "wf_"
     )
+
 
 
 @pytest.mark.asyncio
@@ -357,6 +411,7 @@ async def test_start_async_returns_unique_execution_ids(
         workflow=FakeWorkflow(),
         repository=InMemoryWorkflowRepository(),
     )
+
 
     first_result = (
         await service.start_async(
@@ -369,10 +424,12 @@ async def test_start_async_returns_unique_execution_ids(
         )
     )
 
+
     assert (
         first_result["execution_id"]
         != second_result["execution_id"]
     )
+
 
 
 @pytest.mark.asyncio
@@ -384,9 +441,11 @@ async def test_start_async_persists_queued_execution(
         valid_payload
     )
 
+
     execution = await service.get_execution(
         result["execution_id"]
     )
+
 
     assert execution["execution_id"] == (
         result["execution_id"]
@@ -401,6 +460,7 @@ async def test_start_async_persists_queued_execution(
     )
 
 
+
 @pytest.mark.asyncio
 async def test_start_async_returns_status_endpoint_with_execution_id(
     service,
@@ -410,10 +470,12 @@ async def test_start_async_returns_status_endpoint_with_execution_id(
         valid_payload
     )
 
+
     assert (
         result["execution_id"]
         in result["poll_endpoint"]
     )
+
 
 
 @pytest.mark.asyncio
@@ -425,10 +487,12 @@ async def test_start_async_returns_stream_endpoint_with_execution_id(
         valid_payload
     )
 
+
     assert (
         result["execution_id"]
         in result["stream_endpoint"]
     )
+
 
 
 @pytest.mark.asyncio
@@ -445,6 +509,7 @@ async def test_start_async_rejects_missing_brief_id(
         )
 
 
+
 @pytest.mark.asyncio
 async def test_start_async_rejects_missing_brief_text(
     service,
@@ -453,6 +518,7 @@ async def test_start_async_rejects_missing_brief_text(
         await service.start_async(
             {"brief_id": "brief_123"}
         )
+
 
 
 @pytest.mark.asyncio
@@ -468,9 +534,11 @@ async def test_start_async_rejects_empty_brief_text(
         )
 
 
+
 # ---------------------------------------------------------------------------
 # Execution retrieval
 # ---------------------------------------------------------------------------
+
 
 
 @pytest.mark.asyncio
@@ -480,12 +548,14 @@ async def test_get_execution_raises_for_unknown_id():
         repository=InMemoryWorkflowRepository(),
     )
 
+
     with pytest.raises(
         WorkflowNotFoundError
     ):
         await service.get_execution(
             "does-not-exist"
         )
+
 
 
 @pytest.mark.asyncio
@@ -497,9 +567,11 @@ async def test_get_execution_returns_started_execution(
         valid_payload
     )
 
+
     execution = await service.get_execution(
         started["execution_id"]
     )
+
 
     assert (
         execution["execution_id"]
@@ -509,6 +581,7 @@ async def test_get_execution_returns_started_execution(
         execution["workflow_status"]
         == JobStatus.QUEUED
     )
+
 
 
 @pytest.mark.asyncio
@@ -521,6 +594,7 @@ async def test_get_execution_rejects_invalid_id(
         )
 
 
+
 @pytest.mark.asyncio
 async def test_get_execution_rejects_empty_id(
     service,
@@ -529,17 +603,17 @@ async def test_get_execution_rejects_empty_id(
         await service.get_execution("")
 
 
+
 @pytest.mark.asyncio
 async def test_get_execution_rejects_none_id(
     service,
 ):
     with pytest.raises(ValidationError):
         await service.get_execution(None)
-
-
 # ---------------------------------------------------------------------------
 # Repository behavior
 # ---------------------------------------------------------------------------
+
 
 
 @pytest.mark.asyncio
@@ -549,19 +623,24 @@ async def test_in_memory_repository_saves_execution(
 ):
     execution_id = f"wf_{uuid4()}"
 
+
     execution = {
         "execution_id": execution_id,
         "brief_id": valid_payload["brief_id"],
         "workflow_status": JobStatus.QUEUED,
     }
 
+
     await repository.save(execution)
+
 
     stored = await repository.get(
         execution_id
     )
 
+
     assert stored == execution
+
 
 
 @pytest.mark.asyncio
@@ -571,29 +650,36 @@ async def test_in_memory_repository_updates_execution(
 ):
     execution_id = f"wf_{uuid4()}"
 
+
     execution = {
         "execution_id": execution_id,
         "brief_id": valid_payload["brief_id"],
         "workflow_status": JobStatus.QUEUED,
     }
 
+
     await repository.save(execution)
+
 
     updated_execution = {
         **execution,
         "workflow_status": JobStatus.PROCESSING,
     }
 
+
     await repository.save(updated_execution)
+
 
     stored = await repository.get(
         execution_id
     )
 
+
     assert (
         stored["workflow_status"]
         == JobStatus.PROCESSING
     )
+
 
 
 @pytest.mark.asyncio
@@ -608,6 +694,7 @@ async def test_in_memory_repository_raises_for_missing_execution(
         )
 
 
+
 @pytest.mark.asyncio
 async def test_in_memory_repository_isolates_executions(
     repository,
@@ -616,11 +703,13 @@ async def test_in_memory_repository_isolates_executions(
     first_id = f"wf_{uuid4()}"
     second_id = f"wf_{uuid4()}"
 
+
     first_execution = {
         "execution_id": first_id,
         "brief_id": valid_payload["brief_id"],
         "workflow_status": JobStatus.QUEUED,
     }
+
 
     second_execution = {
         "execution_id": second_id,
@@ -628,8 +717,10 @@ async def test_in_memory_repository_isolates_executions(
         "workflow_status": JobStatus.QUEUED,
     }
 
+
     await repository.save(first_execution)
     await repository.save(second_execution)
+
 
     first_stored = await repository.get(
         first_id
@@ -637,6 +728,7 @@ async def test_in_memory_repository_isolates_executions(
     second_stored = await repository.get(
         second_id
     )
+
 
     assert (
         first_stored["execution_id"]
@@ -648,9 +740,11 @@ async def test_in_memory_repository_isolates_executions(
     )
 
 
+
 # ---------------------------------------------------------------------------
 # Workflow invocation behavior
 # ---------------------------------------------------------------------------
+
 
 
 @pytest.mark.asyncio
@@ -659,14 +753,17 @@ async def test_service_invokes_workflow_with_initialized_state(
 ):
     workflow = RecordingWorkflow()
 
+
     service = WorkflowService(
         workflow=workflow,
         repository=InMemoryWorkflowRepository(),
     )
 
+
     await service.execute_sync(
         valid_payload
     )
+
 
     assert len(
         workflow.invoked_states
@@ -685,6 +782,7 @@ async def test_service_invokes_workflow_with_initialized_state(
     )
 
 
+
 @pytest.mark.asyncio
 async def test_service_does_not_expose_raw_brief_in_result_metadata(
     service,
@@ -694,7 +792,9 @@ async def test_service_does_not_expose_raw_brief_in_result_metadata(
         valid_payload
     )
 
+
     assert "raw_brief_text" not in started
+
 
 
 @pytest.mark.asyncio
@@ -706,10 +806,12 @@ async def test_service_failure_raises_workflow_error(
         repository=InMemoryWorkflowRepository(),
     )
 
+
     with pytest.raises(RuntimeError):
         await service.execute_sync(
             valid_payload
         )
+
 
 
 @pytest.mark.asyncio
@@ -718,22 +820,27 @@ async def test_service_failure_does_not_leave_queued_execution(
 ):
     repository = InMemoryWorkflowRepository()
 
+
     service = WorkflowService(
         workflow=FailingWorkflow(),
         repository=repository,
     )
+
 
     with pytest.raises(RuntimeError):
         await service.execute_sync(
             valid_payload
         )
 
+
     assert repository._executions == {}
+
 
 
 # ---------------------------------------------------------------------------
 # Cancellation
 # ---------------------------------------------------------------------------
+
 
 
 @pytest.mark.asyncio
@@ -745,14 +852,17 @@ async def test_cancel_execution_marks_cancelled(
         valid_payload
     )
 
+
     result = await service.cancel_execution(
         started["execution_id"]
     )
+
 
     assert (
         result["workflow_status"]
         == JobStatus.CANCELLED
     )
+
 
 
 @pytest.mark.asyncio
@@ -767,6 +877,7 @@ async def test_cancel_unknown_execution_raises_not_found(
         )
 
 
+
 @pytest.mark.asyncio
 async def test_cancel_invalid_execution_raises_validation_error(
     service,
@@ -775,6 +886,7 @@ async def test_cancel_invalid_execution_raises_validation_error(
         await service.cancel_execution(
             "not-a-uuid"
         )
+
 
 
 @pytest.mark.asyncio
@@ -786,13 +898,16 @@ async def test_cancelled_execution_is_persisted(
         valid_payload
     )
 
+
     await service.cancel_execution(
         started["execution_id"]
     )
 
+
     execution = await service.get_execution(
         started["execution_id"]
     )
+
 
     assert (
         execution["workflow_status"]
@@ -800,9 +915,11 @@ async def test_cancelled_execution_is_persisted(
     )
 
 
+
 # ---------------------------------------------------------------------------
 # Convenience runner
 # ---------------------------------------------------------------------------
+
 
 
 if __name__ == "__main__":

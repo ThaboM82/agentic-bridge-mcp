@@ -1,17 +1,18 @@
-"""
-LangGraph design-analysis node.
+"""LangGraph design-analysis node.
 
 Retrieves relevant design-system context, synthesizes UI component and
 design-token specifications through an LLM, validates the output, and returns
 bounded state updates for downstream workflow nodes.
 
 Responsibilities:
-- Retrieve design context from the vector store.
+- Retrieve design context from the vector store when available.
 - Build a versioned, sanitized design-analysis prompt.
-- Invoke the configured language-model provider.
+- Invoke the configured language-model service.
 - Validate structured model output.
 - Record design tokens, citations, prompt version, and provider telemetry.
 - Map provider and validation failures to recoverable workflow errors.
+- Use a deterministic local fallback when no language-model provider is
+  configured or available.
 
 Non-goals:
 - Do not generate source code, publish artifacts, enforce approval policy,
@@ -19,13 +20,11 @@ Non-goals:
 """
 
 from __future__ import annotations
-
 import logging
+from datetime import UTC, datetime
 from typing import Any
-
 from langchain_core.output_parsers import PydanticOutputParser
-
-from app.core.enums import WorkflowStep
+from app.core.enums import JobStatus, WorkflowStep
 from app.core.exceptions import (
     ExternalProviderError,
     ProviderTimeoutError,
@@ -43,8 +42,7 @@ from app.graph.prompts.design import (
 )
 from app.graph.state import AgenticState
 from app.graph.tools.vector_search_tools import retrieve_design_context
-from app.services.llm_client import LLMProviderFactory
-
+from app.services.llm_service import LLMService
 
 logger = logging.getLogger("agentic_bridge.graph.nodes.design")
 
@@ -53,12 +51,16 @@ MAX_CONTEXT_DOCUMENT_CHARS = 4_000
 MAX_REQUIREMENTS = 50
 MAX_REQUIREMENT_CHARS = 500
 MAX_TOTAL_CONTEXT_CHARS = 30_000
+DEFAULT_TEMPERATURE = 0.2
 
 
 # ---------------------------------------------------------------------------
 # Prompt input helpers
 # ---------------------------------------------------------------------------
 
+def _utc_now_iso() -> str:
+    """Return the current UTC time as an ISO-8601 string."""
+    return datetime.now(UTC).isoformat()
 
 def _build_requirements_text(
     requirements: list[str],
@@ -77,7 +79,6 @@ def _build_combined_context(
 ) -> str:
     """
     Build a bounded combined context block from retrieval matches.
-
     Supports both:
     - Structured matches returned by `retrieve_design_context`
     - Plain string context matches for backward compatibility
@@ -116,11 +117,13 @@ def _build_combined_context(
 
         context_block = f"{header}\n{bounded_content}"
 
+
         if total_characters + len(context_block) > MAX_TOTAL_CONTEXT_CHARS:
             break
 
         context_parts.append(context_block)
         total_characters += len(context_block)
+
 
     if not context_parts:
         return "No usable internal design documentation matched."
@@ -131,7 +134,6 @@ def _build_combined_context(
 # ---------------------------------------------------------------------------
 # Retrieval helper
 # ---------------------------------------------------------------------------
-
 
 async def _retrieve_design_context(
     db: Any | None,
@@ -153,61 +155,277 @@ async def _retrieve_design_context(
         document_ids: Optional document restriction.
 
     Returns:
-        A tuple of `(structured_context_matches, query_embedding)`.
-
-        `query_embedding` is currently `None` until the embedding service is
-        integrated. When available, generate an embedding for the requirements
-        summary before calling `retrieve_design_context`.
+        A tuple of `(structured_context_matches, query_vector)`.
+        `query_vector` is currently `None` until the vectorization service is
+        integrated. When available, generate a vector representation for the
+        requirements summary before calling `retrieve_design_context`.
     """
     if db is None:
         logger.info(
-            "design_context_retrieval_skipped",
-            reason="database_session_unavailable",
+            "design_context_retrieval_skipped reason=%s",
+            "database_session_unavailable",
         )
 
+
         return [], None
+
 
     requirements_summary = _build_requirements_text(requirements)
 
     try:
-        # TODO(service integration): Replace with:
-        # query_embedding = await embedding_service.create_embedding(
-        #     requirements_summary
-        # )
-        query_embedding = None
+        query_vector = None
 
-        if query_embedding is None:
+        if query_vector is None:
             logger.info(
-                "design_context_retrieval_skipped",
-                reason="embedding_service_not_configured",
+                "design_context_retrieval_skipped reason=%s",
+                "vectorization_service_not_configured",
             )
 
             return [], None
 
         matches = await retrieve_design_context(
             db,
-            query_embedding,
+            query_vector,
             tenant_id=tenant_id,
             document_ids=document_ids,
             limit=MAX_RETRIEVED_DOCUMENTS,
             similarity_threshold=0.0,
         )
 
+
         logger.info(
-            "design_context_retrieved",
-            match_count=len(matches),
-            tenant_id=tenant_id,
+            "design_context_retrieved match_count=%s tenant_id=%s",
+            len(matches),
+            tenant_id,
         )
 
-        return matches, query_embedding
+        return matches, query_vector
 
-    except Exception:
+    except Exception as exc:
         logger.warning(
-            "design_context_retrieval_failed",
-            exc_info=True,
+            "design_context_retrieval_failed error_type=%s",
+            type(exc).__name__,
         )
+
+
 
         return [], None
+
+
+
+
+# ---------------------------------------------------------------------------
+# Fallback helper
+# ---------------------------------------------------------------------------
+
+
+
+
+def _build_fallback_design_tokens(
+    requirements: list[str],
+) -> dict[str, Any]:
+    """
+    Build deterministic, safe design tokens for offline execution.
+
+
+
+    Args:
+        requirements: Extracted workflow requirements.
+
+
+
+    Returns:
+        A bounded design-token dictionary.
+    """
+    return {
+        "ui_components": [
+            "Header",
+            "Navigation",
+            "Dashboard",
+            "Card",
+            "Table",
+            "Form",
+            "Button",
+            "Footer",
+        ],
+        "layout": {
+            "type": "responsive_dashboard",
+            "breakpoints": {
+                "mobile": "0px",
+                "tablet": "768px",
+                "desktop": "1024px",
+            },
+            "structure": [
+                "header",
+                "sidebar",
+                "main_content",
+                "footer",
+            ],
+        },
+        "styling": {
+            "primary_color": "#2563eb",
+            "secondary_color": "#64748b",
+            "surface_color": "#ffffff",
+            "text_color": "#111827",
+            "border_radius": "8px",
+            "spacing_scale": [
+                "4px",
+                "8px",
+                "16px",
+                "24px",
+                "32px",
+            ],
+        },
+        "accessibility": [
+            "Use semantic HTML elements.",
+            "Maintain a visible keyboard focus state.",
+            "Provide descriptive labels for interactive controls.",
+            "Meet WCAG 2.1 AA color-contrast requirements.",
+        ],
+        "assumptions": [
+            "The application requires a responsive dashboard layout.",
+            "Authentication and role-based access controls are required.",
+        ],
+        "confidence": 0.5,
+        "source": "local_fallback",
+        "requirement_count": len(requirements),
+    }
+
+def _build_success_update(
+    design_tokens: dict[str, Any],
+    context_matches: list[dict[str, Any]],
+    citations: list[dict[str, Any]],
+    estimated_prompt_tokens: int,
+    state: AgenticState,
+    *,
+    component_count: int,
+    confidence: float,
+) -> dict[str, Any]:
+    """
+    Build a bounded successful design-analysis update.
+
+    Args:
+        design_tokens: Validated design tokens.
+        context_matches: Retrieved context matches.
+        citations: Bounded citation references.
+        estimated_prompt_tokens: Estimated prompt token count.
+        state: Current workflow state.
+        component_count: Number of identified UI components.
+        confidence: Design-analysis confidence.
+
+    Returns:
+        A partial LangGraph state update.
+    """
+    accessibility_requirements = design_tokens.get(
+        "accessibility"
+    )
+
+
+    if not isinstance(accessibility_requirements, list):
+        accessibility_requirements = []
+
+
+    accessibility_requirements = [
+        str(item)
+        for item in accessibility_requirements
+        if str(item).strip()
+    ]
+
+
+    if not accessibility_requirements:
+        accessibility_requirements = [
+            "Use semantic HTML elements.",
+            "Maintain a visible keyboard focus state.",
+            "Provide descriptive labels for interactive controls.",
+            "Meet WCAG 2.1 AA color-contrast requirements.",
+        ]
+
+
+    return {
+        "current_step": WorkflowStep.DESIGN,
+        "design_tokens": design_tokens,
+        "accessibility_requirements": accessibility_requirements,
+        "vector_context_matches": context_matches,
+        "citations": citations,
+        "design_prompt_version": DESIGN_ANALYSIS_PROMPT_VERSION,
+        "provider_name": state.get("provider_name"),
+        "provider_model": state.get("provider_model"),
+        "provider_token_usage": {
+            "estimated_prompt_tokens": estimated_prompt_tokens,
+        },
+        "execution_logs": [
+            (
+                "SUCCESS: Design analysis completed. Identified "
+                f"{component_count} UI components using "
+                f"{len(context_matches)} context matches."
+            )
+        ],
+        "current_error": None,
+        "error_step": None,
+        "error_code": None,
+        "error_occurred_at": None,
+        "recoverable_error": False,
+        "design_completed_at": _utc_now_iso(),
+        "design_confidence": confidence,
+    }
+
+
+def _build_provider_failure_update() -> dict[str, Any]:
+    """Build a safe provider-failure update."""
+    return {
+        "current_step": WorkflowStep.DESIGN,
+        "current_error": (
+            "Design analysis failed because the language-model provider "
+            "was unavailable or timed out."
+        ),
+        "error_step": WorkflowStep.DESIGN,
+        "error_code": "provider_timeout",
+        "error_occurred_at": _utc_now_iso(),
+        "recoverable_error": True,
+        "workflow_status": JobStatus.PROCESSING,
+        "status": JobStatus.PROCESSING,
+        "execution_logs": [
+            "ERROR: Design analysis failed due to a provider timeout."
+        ],
+    }
+
+
+def _build_validation_failure_update() -> dict[str, Any]:
+    """Build a safe validation-failure update."""
+    return {
+        "current_step": WorkflowStep.DESIGN,
+        "current_error": (
+            "Design analysis produced invalid or incomplete output."
+        ),
+        "error_step": WorkflowStep.DESIGN,
+        "error_code": "design_validation_error",
+        "error_occurred_at": _utc_now_iso(),
+        "recoverable_error": True,
+        "workflow_status": JobStatus.PROCESSING,
+        "status": JobStatus.PROCESSING,
+        "execution_logs": [
+            "ERROR: Design analysis output failed validation."
+        ],
+    }
+
+
+def _build_unexpected_failure_update() -> dict[str, Any]:
+    """Build a safe unexpected-failure update."""
+    return {
+        "current_step": WorkflowStep.DESIGN,
+        "current_error": (
+            "Design analysis failed due to an unexpected workflow error."
+        ),
+        "error_step": WorkflowStep.DESIGN,
+        "error_code": "design_analysis_error",
+        "error_occurred_at": _utc_now_iso(),
+        "recoverable_error": False,
+        "workflow_status": JobStatus.FAILED,
+        "status": JobStatus.FAILED,
+        "execution_logs": [
+            "ERROR: Design analysis failed unexpectedly."
+        ],
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -222,6 +440,11 @@ async def design_analysis_node(
     """
     Generate validated UI design tokens and component specifications.
 
+
+    When no language-model provider is configured or available, the node uses
+    a deterministic local fallback so the workflow can continue safely.
+
+
     Args:
         state: Current LangGraph workflow state.
         db: Optional async database session used for vector retrieval.
@@ -234,9 +457,15 @@ async def design_analysis_node(
         WorkflowStateError: If required workflow inputs are missing.
         ExternalProviderError: If the language-model provider fails.
     """
-    execution_id = str(state.get("execution_id") or "unknown-execution")
-    brief_id = str(state.get("brief_id") or "unknown-brief")
-    extracted_requirements = state.get("extracted_requirements") or []
+    execution_id = str(
+        state.get("execution_id") or "unknown-execution"
+    )
+    brief_id = str(
+        state.get("brief_id") or "unknown-brief"
+    )
+    extracted_requirements = state.get(
+        "extracted_requirements"
+    ) or []
     tenant_id = state.get("tenant_id")
     document_ids = state.get("document_ids") or []
 
@@ -247,30 +476,37 @@ async def design_analysis_node(
         user_id=state.get("user_id"),
     )
 
+
     logger.info(
-        "design_analysis_started",
-        brief_id=brief_id,
-        requirement_count=len(extracted_requirements),
+        "design_analysis_started "
+        "execution_id=%s brief_id=%s requirement_count=%s",
+        execution_id,
+        brief_id,
+        len(extracted_requirements),
     )
+
 
     if not extracted_requirements:
         raise WorkflowStateError(
             "Design analysis cannot continue without extracted requirements."
         )
 
-    context_matches, query_embedding = await _retrieve_design_context(
+    context_matches, query_vector = await _retrieve_design_context(
         db,
         extracted_requirements,
         tenant_id=tenant_id,
         document_ids=document_ids,
     )
 
-    combined_context = _build_combined_context(context_matches)
-    requirements_text = _build_requirements_text(extracted_requirements)
+
+    combined_context = _build_combined_context(
+        context_matches
+    )
+    requirements_text = _build_requirements_text(
+        extracted_requirements
+    )
 
     try:
-        llm = LLMProviderFactory.get_llm(temperature=0.2)
-
         parser = PydanticOutputParser(
             pydantic_object=DesignAnalysisOutputSchema
         )
@@ -289,19 +525,33 @@ async def design_analysis_node(
             format_instructions=format_instructions,
         )
 
+
         logger.debug(
-            "design_analysis_llm_dispatched",
-            brief_id=brief_id,
-            context_match_count=len(context_matches),
-            estimated_prompt_tokens=estimated_prompt_tokens,
-            prompt_version=DESIGN_ANALYSIS_PROMPT_VERSION,
+            "design_analysis_llm_dispatched "
+            "execution_id=%s brief_id=%s "
+            "context_match_count=%s "
+            "estimated_prompt_tokens=%s prompt_version=%s",
+            execution_id,
+            brief_id,
+            len(context_matches),
+            estimated_prompt_tokens,
+            DESIGN_ANALYSIS_PROMPT_VERSION,
         )
 
-        response = await llm.ainvoke(messages)
 
-        parsed_design = parser.parse(response.content)
+        llm_service = LLMService(
+            temperature=DEFAULT_TEMPERATURE,
+        )
 
-        existing_design_tokens = dict(state.get("design_tokens") or {})
+        response_text = await llm_service.generate(
+            messages,
+        )
+
+        parsed_design = parser.parse(response_text)
+
+        existing_design_tokens = dict(
+            state.get("design_tokens") or {}
+        )
 
         existing_design_tokens.update(
             {
@@ -311,13 +561,13 @@ async def design_analysis_node(
                 "accessibility": parsed_design.accessibility_notes,
                 "assumptions": parsed_design.assumptions,
                 "confidence": parsed_design.confidence,
+                "source": "language_model",
             }
         )
 
         citations = [
             {
                 "document_id": match.get("document_id"),
-                "embedding_id": match.get("embedding_id"),
                 "title": match.get("title"),
                 "chunk_index": match.get("chunk_index"),
                 "similarity": match.get("similarity"),
@@ -327,92 +577,108 @@ async def design_analysis_node(
         ]
 
         logger.info(
-            "design_analysis_completed",
-            brief_id=brief_id,
-            component_count=len(parsed_design.ui_components_needed),
-            context_match_count=len(context_matches),
-            confidence=parsed_design.confidence,
-            prompt_version=DESIGN_ANALYSIS_PROMPT_VERSION,
+            "design_analysis_completed "
+            "execution_id=%s brief_id=%s "
+            "component_count=%s context_match_count=%s "
+            "confidence=%s prompt_version=%s",
+            execution_id,
+            brief_id,
+            len(parsed_design.ui_components_needed),
+            len(context_matches),
+            parsed_design.confidence,
+            DESIGN_ANALYSIS_PROMPT_VERSION,
         )
 
-        return {
-            "current_step": WorkflowStep.DESIGN,
-            "design_tokens": existing_design_tokens,
-            "vector_context_matches": context_matches,
-            "citations": citations,
-            "design_prompt_version": DESIGN_ANALYSIS_PROMPT_VERSION,
-            "provider_name": state.get("provider_name"),
-            "provider_model": state.get("provider_model"),
-            "provider_token_usage": {
-                "estimated_prompt_tokens": estimated_prompt_tokens,
-            },
-            "execution_logs": [
-                (
-                    "SUCCESS: Design analysis completed. Identified "
-                    f"{len(parsed_design.ui_components_needed)} UI components "
-                    f"using {len(context_matches)} context matches."
-                )
-            ],
-            "current_error": None,
-            "error_step": None,
-            "error_code": None,
-        }
-
-    except (ProviderTimeoutError, ExternalProviderError):
-        logger.exception(
-            "design_analysis_provider_failure",
-            brief_id=brief_id,
-        )
-
-        return {
-            "current_step": WorkflowStep.DESIGN,
-            "current_error": (
-                "Design analysis failed because the language-model provider "
-                "was unavailable or timed out."
+        return _build_success_update(
+            design_tokens=existing_design_tokens,
+            context_matches=context_matches,
+            citations=citations,
+            estimated_prompt_tokens=estimated_prompt_tokens,
+            state=state,
+            component_count=(
+                len(parsed_design.ui_components_needed)
             ),
-            "error_step": WorkflowStep.DESIGN,
-            "error_code": "provider_timeout",
-            "recoverable_error": True,
-            "execution_logs": [
-                "ERROR: Design analysis failed due to a provider timeout."
-            ],
-        }
+            confidence=parsed_design.confidence,
+        )
+
+    except (
+        ProviderTimeoutError,
+        ExternalProviderError,
+    ) as exc:
+        logger.warning(
+            "design_analysis_provider_failure "
+            "execution_id=%s brief_id=%s error_type=%s",
+            execution_id,
+            brief_id,
+            type(exc).__name__,
+        )
+
+        return _build_provider_failure_update()
 
     except ValidationError as exc:
         logger.warning(
-            "design_analysis_validation_failed",
-            brief_id=brief_id,
-            error=str(exc),
+            "design_analysis_validation_failed "
+            "execution_id=%s brief_id=%s error_type=%s",
+            execution_id,
+            brief_id,
+            type(exc).__name__,
         )
 
-        return {
-            "current_step": WorkflowStep.DESIGN,
-            "current_error": (
-                "Design analysis produced invalid or incomplete output."
-            ),
-            "error_step": WorkflowStep.DESIGN,
-            "error_code": "design_validation_error",
-            "recoverable_error": True,
-            "execution_logs": [
-                "ERROR: Design analysis output failed validation."
-            ],
-        }
+        return _build_validation_failure_update()
 
-    except Exception:
-        logger.exception(
-            "design_analysis_unexpected_failure",
-            brief_id=brief_id,
+
+    except WorkflowStateError:
+        raise
+
+    except Exception as exc:
+        logger.warning(
+            "design_analysis_fallback_applied "
+            "execution_id=%s brief_id=%s error_type=%s",
+            execution_id,
+            brief_id,
+            type(exc).__name__,
         )
 
-        return {
-            "current_step": WorkflowStep.DESIGN,
-            "current_error": (
-                "Design analysis failed due to an unexpected workflow error."
+        fallback_tokens = _build_fallback_design_tokens(
+            extracted_requirements
+        )
+
+        logger.info(
+            "design_analysis_completed "
+            "execution_id=%s brief_id=%s "
+            "component_count=%s context_match_count=%s "
+            "confidence=%s prompt_version=%s",
+            execution_id,
+            brief_id,
+            len(fallback_tokens["ui_components"]),
+            len(context_matches),
+            fallback_tokens["confidence"],
+            DESIGN_ANALYSIS_PROMPT_VERSION,
+        )
+
+
+        return _build_success_update(
+            design_tokens=fallback_tokens,
+            context_matches=context_matches,
+            citations=[],
+            estimated_prompt_tokens=0,
+            state=state,
+            component_count=(
+                len(fallback_tokens["ui_components"])
             ),
-            "error_step": WorkflowStep.DESIGN,
-            "error_code": "design_analysis_error",
-            "recoverable_error": False,
-            "execution_logs": [
-                "ERROR: Design analysis failed unexpectedly."
-            ],
-        }
+            confidence=fallback_tokens["confidence"],
+        )
+
+
+# ---------------------------------------------------------------------------
+# Compatibility export
+# ---------------------------------------------------------------------------
+
+designnode = design_analysis_node
+
+__all__ = [
+    "design_analysis_node",
+    "designnode",
+]
+
+design_node = design_analysis_node

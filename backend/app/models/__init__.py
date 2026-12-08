@@ -1,18 +1,15 @@
 """
 Database model package for AgenticBridge.
 
+
 Importing this package registers all SQLAlchemy ORM models with the shared
 declarative base.
 """
 
+
 from app.models.base import (
     TimestampMixin,
     UUIDPrimaryKeyMixin,
-)
-from app.models.tenant import (
-    Tenant,
-    TenantInvitation,
-    TenantSettings,
 )
 from app.models.user import (
     User,
@@ -21,10 +18,18 @@ from app.models.user import (
 from app.models.api_key import (
     ApiKey,
 )
-from app.models.document import (
+from app.models.documents import (
     Document,
     DocumentChunk,
     DocumentVersion,
+)
+from app.models.tenant import (
+    Tenant,
+    TenantAuditEvent,
+    TenantDomain,
+    TenantInvitation,
+    TenantSettings,
+    TenantUsageRecord,
 )
 from app.models.vector_model import (
     DocumentEmbedding,
@@ -45,6 +50,9 @@ from app.models.workflow_model import (
     WorkflowAuditEventModel,
     WorkflowExecutionModel,
     WorkflowStepModel,
+)
+from app.models.workflow_checkpoint_model import (
+    WorkflowCheckpointModel,
 )
 from app.models.approval import (
     Approval,
@@ -90,6 +98,7 @@ from app.models.retention import (
     RetentionJob,
 )
 
+
 __all__ = [
     "ApiKey",
     "Approval",
@@ -122,8 +131,11 @@ __all__ = [
     "SavedSearch",
     "SearchFeedback",
     "Tenant",
+    "TenantAuditEvent",
+    "TenantDomain",
     "TenantInvitation",
     "TenantSettings",
+    "TenantUsageRecord",
     "TimestampMixin",
     "UUIDPrimaryKeyMixin",
     "UsageEvent",
@@ -137,6 +149,10 @@ __all__ = [
     "WorkflowApprovalModel",
     "WorkflowArtifactModel",
     "WorkflowAuditEventModel",
+    "WorkflowCheckpointModel",
     "WorkflowExecutionModel",
     "WorkflowStepModel",
 ]
+from app.models.documents import DocumentModel
+
+__all__.append("DocumentModel")

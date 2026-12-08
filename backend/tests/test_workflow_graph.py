@@ -1,9 +1,10 @@
 ﻿"""
-Comprehensive tests for workflow graph routing.
+Tests for workflow routing compatibility.
 
 These tests cover ingestion, validation, approval, and error routing,
-including success paths, warnings, failures, recoverable and non-recoverable
-errors, retry limits, cancellation, approval outcomes, and terminal routing.
+including success paths, warnings, failures, recoverable and
+non-recoverable errors, retry limits, cancellation, approval outcomes,
+and terminal routing.
 """
 
 from __future__ import annotations
@@ -14,7 +15,6 @@ from uuid import uuid4
 import pytest
 
 from app.core.enums import ApprovalStatus, JobStatus, WorkflowStep
-from app.core.exceptions import ValidationError
 from app.graph.state import (
     create_initial_state,
     set_error,
@@ -46,34 +46,12 @@ def base_state():
     )
 
 
-@pytest.fixture
-def state_factory():
-    def _factory(**overrides):
-        state = create_initial_state(
-            execution_id=f"wf_{uuid4()}",
-            brief_id=f"brief_{uuid4()}",
-            raw_brief_text="Build a dashboard.",
-            tenant_id=str(uuid4()),
-            user_id=str(uuid4()),
-            max_retries=3,
-        )
-
-        return {
-            **state,
-            **overrides,
-        }
-
-    return _factory
-
-
 # ---------------------------------------------------------------------------
 # Ingestion routing
 # ---------------------------------------------------------------------------
 
 
-def test_ingestion_routes_to_requirements(
-    state_factory=None,
-):
+def test_ingestion_routes_to_requirements():
     state = create_initial_state(
         execution_id="wf_1",
         brief_id="brief_1",
@@ -83,13 +61,13 @@ def test_ingestion_routes_to_requirements(
     state_with_requirements = {
         **state,
         "extracted_requirements": [
-            "Create a dashboard"
+            "Create a dashboard",
         ],
     }
 
     assert (
         route_after_ingestion(
-            state_with_requirements
+            state_with_requirements,
         )
         == "extract_requirements"
     )
@@ -122,7 +100,7 @@ def test_ingestion_routes_to_error_on_failure():
 
     assert (
         route_after_ingestion(
-            failed_state
+            failed_state,
         )
         == "handle_error"
     )
@@ -186,7 +164,7 @@ def test_ingestion_routes_to_error_for_recoverable_failure(
 
     assert (
         route_after_ingestion(
-            failed_state
+            failed_state,
         )
         == "handle_error"
     )
@@ -205,7 +183,7 @@ def test_ingestion_routes_to_error_for_non_recoverable_failure(
 
     assert (
         route_after_ingestion(
-            failed_state
+            failed_state,
         )
         == "handle_error"
     )
@@ -226,7 +204,7 @@ def test_validation_routes_to_review_on_warning(
 
     assert (
         route_after_validation(
-            warning_state
+            warning_state,
         )
         == "review"
     )
@@ -242,7 +220,7 @@ def test_validation_routes_to_error_on_failure(
 
     assert (
         route_after_validation(
-            failed_state
+            failed_state,
         )
         == "handle_error"
     )
@@ -258,7 +236,7 @@ def test_validation_routes_to_review_on_success(
 
     assert (
         route_after_validation(
-            passed_state
+            passed_state,
         )
         == "review"
     )
@@ -277,7 +255,7 @@ def test_validation_routes_to_error_for_recoverable_failure(
 
     assert (
         route_after_validation(
-            failed_state
+            failed_state,
         )
         == "handle_error"
     )
@@ -295,7 +273,7 @@ def test_validation_routes_to_error_for_non_recoverable_failure(
 
     assert (
         route_after_validation(
-            failed_state
+            failed_state,
         )
         == "handle_error"
     )
@@ -311,7 +289,7 @@ def test_validation_routes_to_error_for_unknown_outcome(
 
     assert (
         route_after_validation(
-            unknown_state
+            unknown_state,
         )
         == "handle_error"
     )
@@ -321,9 +299,7 @@ def test_validation_routes_to_error_for_missing_outcome(
     base_state,
 ):
     assert (
-        route_after_validation(
-            base_state
-        )
+        route_after_validation(base_state)
         == "handle_error"
     )
 
@@ -344,7 +320,7 @@ def test_approval_routes_to_publish_when_approved(
 
     assert (
         route_after_approval(
-            approved_state
+            approved_state,
         )
         == "publish"
     )
@@ -361,7 +337,7 @@ def test_approval_routes_to_error_when_rejected(
 
     assert (
         route_after_approval(
-            rejected_state
+            rejected_state,
         )
         == "handle_error"
     )
@@ -378,7 +354,7 @@ def test_approval_routes_to_error_when_pending(
 
     assert (
         route_after_approval(
-            pending_state
+            pending_state,
         )
         == "handle_error"
     )
@@ -395,7 +371,7 @@ def test_approval_routes_to_error_when_changes_requested(
 
     assert (
         route_after_approval(
-            changes_state
+            changes_state,
         )
         == "handle_error"
     )
@@ -420,7 +396,7 @@ def test_approval_routes_to_error_for_unknown_review_status(
 
     assert (
         route_after_approval(
-            unknown_state
+            unknown_state,
         )
         == "handle_error"
     )
@@ -458,7 +434,7 @@ def test_recoverable_error_can_retry(
 
     assert (
         route_after_error(
-            recoverable_state
+            recoverable_state,
         )
         == "retry"
     )
@@ -477,7 +453,7 @@ def test_recoverable_error_ends_workflow_after_retry_limit(
 
     assert (
         route_after_error(
-            exhausted_state
+            exhausted_state,
         )
         == END
     )
@@ -496,7 +472,7 @@ def test_recoverable_error_ends_workflow_beyond_retry_limit(
 
     assert (
         route_after_error(
-            exhausted_state
+            exhausted_state,
         )
         == END
     )
@@ -528,7 +504,7 @@ def test_cancelled_workflow_ends_workflow(
 
     assert (
         route_after_error(
-            cancelled_state
+            cancelled_state,
         )
         == END
     )
@@ -544,7 +520,7 @@ def test_terminal_completed_workflow_ends_workflow(
 
     assert (
         route_after_error(
-            completed_state
+            completed_state,
         )
         == END
     )
@@ -574,7 +550,7 @@ def test_terminal_cancelled_workflow_ends_workflow(
 
     assert (
         route_after_error(
-            cancelled_state
+            cancelled_state,
         )
         == END
     )
@@ -591,7 +567,7 @@ def test_ingestion_error_takes_precedence_over_requirements(
     state = {
         **base_state,
         "extracted_requirements": [
-            "Create a dashboard"
+            "Create a dashboard",
         ],
     }
 
@@ -602,7 +578,7 @@ def test_ingestion_error_takes_precedence_over_requirements(
 
     assert (
         route_after_ingestion(
-            failed_state
+            failed_state,
         )
         == "handle_error"
     )
@@ -623,7 +599,7 @@ def test_validation_error_takes_precedence_over_success(
 
     assert (
         route_after_validation(
-            failed_state
+            failed_state,
         )
         == "handle_error"
     )
@@ -641,7 +617,7 @@ def test_approval_rejection_takes_precedence_over_approval_flag(
 
     assert (
         route_after_approval(
-            rejected_state
+            rejected_state,
         )
         == "handle_error"
     )

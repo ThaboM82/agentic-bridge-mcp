@@ -14,7 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.enums import UserRole
 from app.core.exceptions import ValidationError
-from app.models.user_model import UserModel
+from app.models.user import UserModel
 from app.repositories.base_repository import BaseRepository
 
 

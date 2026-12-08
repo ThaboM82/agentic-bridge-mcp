@@ -10,7 +10,6 @@ from app.repositories.artifact_repository import ArtifactRepository
 from app.repositories.audit_log_repository import AuditLogRepository
 from app.repositories.base_repository import BaseRepository
 from app.repositories.brief_repository import BriefRepository
-from app.repositories.citation_repository import CitationRepository
 from app.repositories.document_repository import DocumentRepository
 from app.repositories.usage_repository import UsageRepository
 from app.repositories.user_repository import UserRepository
@@ -24,7 +23,6 @@ __all__ = [
     "AuditLogRepository",
     "BaseRepository",
     "BriefRepository",
-    "CitationRepository",
     "DocumentRepository",
     "UsageRepository",
     "UserRepository",

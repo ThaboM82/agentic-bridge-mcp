@@ -17,7 +17,7 @@ from app.core.enums import (
     ApprovalStatus,
 )
 from app.core.exceptions import ValidationError
-from app.models.approval_model import ApprovalModel
+from app.models.approval import ApprovalRequestModel as ApprovalModel
 from app.repositories.base_repository import BaseRepository
 
 

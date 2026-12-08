@@ -1,9 +1,8 @@
-"""
-LangChain callback handlers for workflow observability.
+"""LangChain callback handlers for workflow observability.
 
-This module provides safe, bounded callback handlers for LLM and tool events.
-It records structured telemetry without logging prompts, completions, document
-content, credentials, customer PII, or raw model output.
+This module provides safe, bounded callback handlers for LLM, chain, and tool
+events. It records structured telemetry without logging prompts, completions,
+document content, credentials, customer PII, or raw model output.
 
 Security rules:
 - Never log prompt text, completion text, tool arguments, tool results,
@@ -26,10 +25,9 @@ from langchain_core.callbacks import (
     BaseCallbackHandler,
 )
 
-from app.core.utils import truncate_text
-
 
 logger = logging.getLogger("agentic_bridge.graph.callbacks")
+
 
 MAX_EVENT_FIELD_CHARS = 500
 MAX_EVENT_METADATA_KEYS = 50
@@ -50,6 +48,9 @@ SENSITIVE_KEY_FRAGMENTS: tuple[str, ...] = (
     "private_key",
     "access_key",
     "refresh_token",
+    "database_url",
+    "connection_string",
+    "generated_code",
     "signed_url",
     "storage_url",
     "file_url",
@@ -67,10 +68,16 @@ SECRET_VALUE_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"(?i)\b(?:sk|pk)_-[A-Za-z0-9_-]{20,}"),
     re.compile(
         r"(?i)\b(?:api[_-]?key|apikey|secret[_-]?key|access[_-]?token|"
-        r"refresh[_-]?token|password)\s*[=:]\s*\S+"
+        r"refresh[_-]?token|password|token)\s*[=:]\s*\S+"
     ),
     re.compile(
-        r"(?i)postgresql(?:\+asyncpg)?://[^\s\"']+:[^\s\"']+@"
+        r"(?i)\b(?:postgres(?:ql)?(?:\+asyncpg)?|redis|rediss)://"
+        r"[^\s\"']+:[^\s\"']+@"
+    ),
+    re.compile(
+        r"(?i)(?:^|[?&])(?:token|signature|api[_-]?key|apikey|"
+        r"access[_-]?token|refresh[_-]?token|password|secret)"
+        r"\s*=\s*\S+"
     ),
     re.compile(
         r"(?i)\b(?:bearer|basic)\s+[A-Za-z0-9._~+/-]+=*"
@@ -122,10 +129,7 @@ def sanitize_callback_value(
         return value
 
     if isinstance(value, str):
-        return truncate_text(
-            _redact_string(value),
-            max_length,
-        )
+        return _redact_string(value)[:max_length]
 
     if isinstance(value, UUID):
         return str(value)
@@ -210,20 +214,42 @@ def build_callback_tags(
 
     if execution_id:
         tags.append(
-            f"execution:{truncate_text(str(execution_id), 100)}"
+            f"execution:{str(execution_id)[:100]}"
         )
 
     if workflow_step:
         tags.append(
-            f"step:{truncate_text(str(workflow_step), 100)}"
+            f"step:{str(workflow_step)[:100]}"
         )
 
     if tenant_id:
         tags.append(
-            f"tenant:{truncate_text(str(tenant_id), 100)}"
+            f"tenant:{str(tenant_id)[:100]}"
         )
 
     return tags
+
+
+def _format_event_message(
+    event_name: str,
+    safe_extra: dict[str, Any],
+) -> str:
+    """
+    Build a bounded rendered message containing only safe identifiers.
+
+    Structured fields remain in ``extra``. Only selected non-sensitive
+    identifiers are included in the rendered message so standard log capture
+    can correlate the event.
+    """
+    message = event_name
+
+    for field_name in ("model_name", "tool_name"):
+        value = safe_extra.get(field_name)
+
+        if isinstance(value, str) and value:
+            message = f"{message} {field_name}={value}"
+
+    return message
 
 
 class WorkflowCallbackHandler(BaseCallbackHandler):
@@ -261,6 +287,7 @@ class WorkflowCallbackHandler(BaseCallbackHandler):
         self,
         event_name: str,
         *,
+        level: int = logging.INFO,
         run_id: UUID | None = None,
         parent_run_id: UUID | None = None,
         metadata: dict[str, Any] | None = None,
@@ -271,24 +298,37 @@ class WorkflowCallbackHandler(BaseCallbackHandler):
             safe_metadata = sanitize_callback_metadata(metadata)
             safe_extra = sanitize_callback_metadata(extra)
 
-            logger.info(
-                event_name,
-                execution_id=self.execution_id,
-                workflow_step=self.workflow_step,
-                tenant_id=self.tenant_id,
-                run_id=str(run_id) if run_id else None,
-                parent_run_id=(
+            log_fields: dict[str, Any] = {
+                "execution_id": self.execution_id,
+                "workflow_step": self.workflow_step,
+                "tenant_id": self.tenant_id,
+                "run_id": str(run_id) if run_id else None,
+                "parent_run_id": (
                     str(parent_run_id) if parent_run_id else None
                 ),
-                **safe_metadata,
-                **safe_extra,
+            }
+
+            log_fields.update(safe_metadata)
+            log_fields.update(safe_extra)
+
+            message = _format_event_message(
+                event_name,
+                safe_extra,
+            )
+
+            logger.log(
+                level,
+                message,
+                extra=log_fields,
             )
         except Exception:
             # Observability must never break workflow execution.
             logger.exception(
                 "workflow_callback_event_failed",
-                execution_id=self.execution_id,
-                workflow_step=self.workflow_step,
+                extra={
+                    "execution_id": self.execution_id,
+                    "workflow_step": self.workflow_step,
+                },
             )
 
     def on_llm_start(
@@ -313,7 +353,9 @@ class WorkflowCallbackHandler(BaseCallbackHandler):
             run_id=run_id,
             parent_run_id=parent_run_id,
             model_name=model_name,
-            prompt_count=len(prompts) if isinstance(prompts, list) else None,
+            prompt_count=(
+                len(prompts) if isinstance(prompts, list) else None
+            ),
         )
 
     def on_llm_end(
@@ -345,6 +387,55 @@ class WorkflowCallbackHandler(BaseCallbackHandler):
         """Record an LLM failure without recording provider payloads."""
         self._log_event(
             "workflow_llm_failed",
+            level=logging.ERROR,
+            run_id=run_id,
+            parent_run_id=parent_run_id,
+            error_type=type(error).__name__,
+        )
+
+    def on_chain_start(
+        self,
+        serialized: dict[str, Any],
+        inputs: dict[str, Any],
+        *,
+        run_id: UUID,
+        parent_run_id: UUID | None = None,
+        **kwargs: Any,
+    ) -> None:
+        """Record chain start without recording chain inputs."""
+        self._log_event(
+            "workflow_chain_started",
+            run_id=run_id,
+            parent_run_id=parent_run_id,
+        )
+
+    def on_chain_end(
+        self,
+        outputs: dict[str, Any],
+        *,
+        run_id: UUID,
+        parent_run_id: UUID | None = None,
+        **kwargs: Any,
+    ) -> None:
+        """Record chain completion without recording chain outputs."""
+        self._log_event(
+            "workflow_chain_completed",
+            run_id=run_id,
+            parent_run_id=parent_run_id,
+        )
+
+    def on_chain_error(
+        self,
+        error: BaseException,
+        *,
+        run_id: UUID,
+        parent_run_id: UUID | None = None,
+        **kwargs: Any,
+    ) -> None:
+        """Record a chain failure without recording chain payloads."""
+        self._log_event(
+            "workflow_chain_failed",
+            level=logging.ERROR,
             run_id=run_id,
             parent_run_id=parent_run_id,
             error_type=type(error).__name__,
@@ -398,6 +489,7 @@ class WorkflowCallbackHandler(BaseCallbackHandler):
         """Record a tool failure without recording tool output."""
         self._log_event(
             "workflow_tool_failed",
+            level=logging.ERROR,
             run_id=run_id,
             parent_run_id=parent_run_id,
             error_type=type(error).__name__,
@@ -438,6 +530,7 @@ class AsyncWorkflowCallbackHandler(AsyncCallbackHandler):
         self,
         event_name: str,
         *,
+        level: int = logging.INFO,
         run_id: UUID | None = None,
         parent_run_id: UUID | None = None,
         metadata: dict[str, Any] | None = None,
@@ -448,23 +541,36 @@ class AsyncWorkflowCallbackHandler(AsyncCallbackHandler):
             safe_metadata = sanitize_callback_metadata(metadata)
             safe_extra = sanitize_callback_metadata(extra)
 
-            logger.info(
-                event_name,
-                execution_id=self.execution_id,
-                workflow_step=self.workflow_step,
-                tenant_id=self.tenant_id,
-                run_id=str(run_id) if run_id else None,
-                parent_run_id=(
+            log_fields: dict[str, Any] = {
+                "execution_id": self.execution_id,
+                "workflow_step": self.workflow_step,
+                "tenant_id": self.tenant_id,
+                "run_id": str(run_id) if run_id else None,
+                "parent_run_id": (
                     str(parent_run_id) if parent_run_id else None
                 ),
-                **safe_metadata,
-                **safe_extra,
+            }
+
+            log_fields.update(safe_metadata)
+            log_fields.update(safe_extra)
+
+            message = _format_event_message(
+                event_name,
+                safe_extra,
+            )
+
+            logger.log(
+                level,
+                message,
+                extra=log_fields,
             )
         except Exception:
             logger.exception(
                 "workflow_async_callback_event_failed",
-                execution_id=self.execution_id,
-                workflow_step=self.workflow_step,
+                extra={
+                    "execution_id": self.execution_id,
+                    "workflow_step": self.workflow_step,
+                },
             )
 
     async def on_llm_start(
@@ -489,7 +595,9 @@ class AsyncWorkflowCallbackHandler(AsyncCallbackHandler):
             run_id=run_id,
             parent_run_id=parent_run_id,
             model_name=model_name,
-            prompt_count=len(prompts) if isinstance(prompts, list) else None,
+            prompt_count=(
+                len(prompts) if isinstance(prompts, list) else None
+            ),
         )
 
     async def on_llm_end(
@@ -521,6 +629,55 @@ class AsyncWorkflowCallbackHandler(AsyncCallbackHandler):
         """Record an async LLM failure without recording provider payloads."""
         await self._log_event(
             "workflow_llm_failed",
+            level=logging.ERROR,
+            run_id=run_id,
+            parent_run_id=parent_run_id,
+            error_type=type(error).__name__,
+        )
+
+    async def on_chain_start(
+        self,
+        serialized: dict[str, Any],
+        inputs: dict[str, Any],
+        *,
+        run_id: UUID,
+        parent_run_id: UUID | None = None,
+        **kwargs: Any,
+    ) -> None:
+        """Record async chain start without recording chain inputs."""
+        await self._log_event(
+            "workflow_chain_started",
+            run_id=run_id,
+            parent_run_id=parent_run_id,
+        )
+
+    async def on_chain_end(
+        self,
+        outputs: dict[str, Any],
+        *,
+        run_id: UUID,
+        parent_run_id: UUID | None = None,
+        **kwargs: Any,
+    ) -> None:
+        """Record async chain completion without recording chain outputs."""
+        await self._log_event(
+            "workflow_chain_completed",
+            run_id=run_id,
+            parent_run_id=parent_run_id,
+        )
+
+    async def on_chain_error(
+        self,
+        error: BaseException,
+        *,
+        run_id: UUID,
+        parent_run_id: UUID | None = None,
+        **kwargs: Any,
+    ) -> None:
+        """Record an async chain failure without recording chain payloads."""
+        await self._log_event(
+            "workflow_chain_failed",
+            level=logging.ERROR,
             run_id=run_id,
             parent_run_id=parent_run_id,
             error_type=type(error).__name__,
@@ -574,6 +731,7 @@ class AsyncWorkflowCallbackHandler(AsyncCallbackHandler):
         """Record an async tool failure without recording tool output."""
         await self._log_event(
             "workflow_tool_failed",
+            level=logging.ERROR,
             run_id=run_id,
             parent_run_id=parent_run_id,
             error_type=type(error).__name__,

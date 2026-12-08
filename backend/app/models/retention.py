@@ -1,4 +1,4 @@
-"""
+﻿"""
 Data-retention policy, retention-job, exemption, and audit models.
 
 These models support tenant-scoped and global data-retention governance. They
@@ -24,7 +24,7 @@ from sqlalchemy import (
     UniqueConstraint,
     func,
 )
-from sqlalchemy.dialects.postgresql import JSONB
+from app.models.base import JSONB
 from sqlalchemy.dialects.postgresql import UUID as PGUUID
 from sqlalchemy.orm import (
     Mapped,

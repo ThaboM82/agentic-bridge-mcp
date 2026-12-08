@@ -1,17 +1,27 @@
 ﻿"""
 Comprehensive tests for application configuration.
 
+
 These tests cover default settings, environment parsing, URL validation,
 CORS origins, upload extensions, production safeguards, secret redaction,
-LLM provider credentials, checkpoint backends, and safe startup diagnostics.
+LLM provider credentials, checkpoint backends, secret-key handling, and safe
+startup diagnostics.
+
+Every test starts with all settings variables removed from the process
+environment, so results never depend on the shell, a local ``.env`` file, or
+the test-only ``SECRET_KEY`` that ``conftest.py`` provides.
 """
+
 
 from __future__ import annotations
 
-import asyncio
+
+from pathlib import Path
 from typing import Any
 
+
 import pytest
+
 
 from app.core.config import Settings, get_settings
 
@@ -19,6 +29,13 @@ from app.core.config import Settings, get_settings
 # ---------------------------------------------------------------------------
 # Fixtures
 # ---------------------------------------------------------------------------
+
+
+@pytest.fixture(autouse=True)
+def clean_settings_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Remove every settings variable so each test controls its own input."""
+    for field_name in Settings.model_fields:
+        monkeypatch.delenv(field_name, raising=False)
 
 
 @pytest.fixture
@@ -45,9 +62,7 @@ def settings(
     base_settings_kwargs: dict[str, Any],
 ) -> Settings:
     """Return a valid isolated Settings instance."""
-    return Settings(
-        **base_settings_kwargs
-    )
+    return Settings(**base_settings_kwargs)
 
 
 # ---------------------------------------------------------------------------
@@ -58,9 +73,7 @@ def settings(
 def test_default_settings_load():
     settings = get_settings()
 
-    assert (
-        settings.APP_NAME == "AgenticBridge"
-    )
+    assert settings.APP_NAME == "AgenticBridge"
     assert settings.APP_ENV in {
         "local",
         "development",
@@ -68,30 +81,19 @@ def test_default_settings_load():
         "staging",
         "production",
     }
-    assert settings.DATABASE_URL.startswith(
-        "postgresql"
-    )
-    assert settings.REDIS_URL.startswith(
-        "redis"
-    )
+    assert settings.DATABASE_URL.startswith("postgresql")
+    assert settings.REDIS_URL.startswith("redis")
 
 
 def test_get_settings_returns_configured_values(
     monkeypatch: pytest.MonkeyPatch,
 ):
-    monkeypatch.setenv(
-        "APP_NAME", "Custom Bridge"
-    )
-    monkeypatch.setenv(
-        "APP_ENV", "test"
-    )
+    monkeypatch.setenv("APP_NAME", "Custom Bridge")
+    monkeypatch.setenv("APP_ENV", "test")
 
     settings = get_settings()
 
-    assert (
-        settings.APP_NAME
-        == "Custom Bridge"
-    )
+    assert settings.APP_NAME == "Custom Bridge"
     assert settings.APP_ENV == "test"
 
 
@@ -104,18 +106,13 @@ def test_settings_support_all_supported_environments():
         "production",
     }
 
-    for environment in (
-        supported_environments
-    ):
+    for environment in supported_environments:
         settings = Settings(
             _env_file=None,
             APP_ENV=environment,
         )
 
-        assert (
-            settings.APP_ENV
-            == environment
-        )
+        assert settings.APP_ENV == environment
 
 
 def test_settings_reject_unknown_environment():
@@ -124,6 +121,52 @@ def test_settings_reject_unknown_environment():
             _env_file=None,
             APP_ENV="unknown",
         )
+
+
+# ---------------------------------------------------------------------------
+# Secret-key handling
+# ---------------------------------------------------------------------------
+
+
+def test_secret_key_defaults_to_empty_when_unset():
+    settings = Settings(_env_file=None)
+
+    assert settings.SECRET_KEY == ""
+
+
+def test_secret_key_is_read_from_environment(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setenv("SECRET_KEY", "e" * 40)
+
+    settings = get_settings()
+
+    assert settings.SECRET_KEY == "e" * 40
+
+
+def test_secret_key_surrounding_whitespace_is_stripped():
+    settings = Settings(
+        _env_file=None,
+        SECRET_KEY="  " + "b" * 32 + "  ",
+    )
+
+    assert settings.SECRET_KEY == "b" * 32
+
+
+def test_get_settings_does_not_read_env_file(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+):
+    (tmp_path / ".env").write_text(
+        "APP_NAME=From Dotenv\nSECRET_KEY=" + "d" * 40 + "\n",
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+
+    settings = get_settings()
+
+    assert settings.APP_NAME == "AgenticBridge"
+    assert settings.SECRET_KEY == ""
 
 
 # ---------------------------------------------------------------------------
@@ -186,10 +229,7 @@ def test_allowed_origins_default_to_empty_list():
         ALLOWED_ORIGINS="",
     )
 
-    assert (
-        settings.ALLOWED_ORIGINS
-        == []
-    )
+    assert settings.ALLOWED_ORIGINS == []
 
 
 # ---------------------------------------------------------------------------
@@ -200,43 +240,28 @@ def test_allowed_origins_default_to_empty_list():
 def test_upload_extensions_are_normalized():
     settings = Settings(
         _env_file=None,
-        ALLOWED_UPLOAD_EXTENSIONS=(
-            "PDF, docx, .txt"
-        ),
+        ALLOWED_UPLOAD_EXTENSIONS="PDF, docx, .txt",
     )
 
-    assert (
-        settings.ALLOWED_UPLOAD_EXTENSIONS
-        == [".pdf", ".docx", ".txt"]
-    )
+    assert settings.ALLOWED_UPLOAD_EXTENSIONS == [".pdf", ".docx", ".txt"]
 
 
 def test_upload_extensions_remove_duplicates():
     settings = Settings(
         _env_file=None,
-        ALLOWED_UPLOAD_EXTENSIONS=(
-            ".pdf, PDF, .pdf, docx"
-        ),
+        ALLOWED_UPLOAD_EXTENSIONS=".pdf, PDF, .pdf, docx",
     )
 
-    assert (
-        settings.ALLOWED_UPLOAD_EXTENSIONS
-        == [".pdf", ".docx"]
-    )
+    assert settings.ALLOWED_UPLOAD_EXTENSIONS == [".pdf", ".docx"]
 
 
 def test_upload_extensions_remove_empty_values():
     settings = Settings(
         _env_file=None,
-        ALLOWED_UPLOAD_EXTENSIONS=(
-            ".pdf,,docx,"
-        ),
+        ALLOWED_UPLOAD_EXTENSIONS=".pdf,,docx,",
     )
 
-    assert (
-        settings.ALLOWED_UPLOAD_EXTENSIONS
-        == [".pdf", ".docx"]
-    )
+    assert settings.ALLOWED_UPLOAD_EXTENSIONS == [".pdf", ".docx"]
 
 
 def test_upload_extensions_default_to_empty_list():
@@ -245,10 +270,7 @@ def test_upload_extensions_default_to_empty_list():
         ALLOWED_UPLOAD_EXTENSIONS="",
     )
 
-    assert (
-        settings.ALLOWED_UPLOAD_EXTENSIONS
-        == []
-    )
+    assert settings.ALLOWED_UPLOAD_EXTENSIONS == []
 
 
 # ---------------------------------------------------------------------------
@@ -280,10 +302,7 @@ def test_supported_database_urls_are_accepted(
         DATABASE_URL=database_url,
     )
 
-    assert (
-        settings.DATABASE_URL
-        == database_url
-    )
+    assert settings.DATABASE_URL == database_url
 
 
 @pytest.mark.parametrize(
@@ -312,10 +331,7 @@ def test_database_url_safe_redacts_credentials():
         DATABASE_URL="postgresql+asyncpg://user:password@localhost/db",
     )
 
-    assert (
-        settings.database_url_safe
-        == "[REDACTED_DATABASE_URL]"
-    )
+    assert settings.database_url_safe == "[REDACTED_DATABASE_URL]"
 
 
 # ---------------------------------------------------------------------------
@@ -347,10 +363,7 @@ def test_supported_redis_urls_are_accepted(
         REDIS_URL=redis_url,
     )
 
-    assert (
-        settings.REDIS_URL
-        == redis_url
-    )
+    assert settings.REDIS_URL == redis_url
 
 
 @pytest.mark.parametrize(
@@ -379,10 +392,7 @@ def test_redis_url_safe_redacts_connection_details():
         REDIS_URL="redis://user:password@localhost:6379/0",
     )
 
-    assert (
-        settings.redis_url_safe
-        == "[REDACTED_REDIS_URL]"
-    )
+    assert settings.redis_url_safe == "[REDACTED_REDIS_URL]"
 
 
 # ---------------------------------------------------------------------------
@@ -413,7 +423,10 @@ def test_production_configuration_valid():
         DEBUG=False,
         SECRET_KEY="a" * 32,
         TRUSTED_HOSTS=["app.example.com"],
-        WORKFLOW_CHECKPOINT_BACKEND="memory",
+        WORKFLOW_CHECKPOINT_BACKEND="postgres",
+        WORKFLOW_CHECKPOINT_DATABASE_URL=(
+            "postgresql+asyncpg://user:password@localhost:5432/checkpoints"
+        ),
         DEFAULT_LLM_PROVIDER="openai",
         OPENAI_API_KEY="test-key",
     )
@@ -510,33 +523,18 @@ def test_safe_startup_diagnostics_do_not_leak_secrets():
     settings = Settings(
         _env_file=None,
         SECRET_KEY="a" * 32,
-        DATABASE_URL=(
-            "postgresql+asyncpg://user:password@localhost/db"
-        ),
+        DATABASE_URL="postgresql+asyncpg://user:password@localhost/db",
         REDIS_URL="redis://localhost:6379/0",
     )
 
-    diagnostics = (
-        settings.get_safe_startup_diagnostics()
-    )
+    diagnostics = settings.get_safe_startup_diagnostics()
 
     serialized = str(diagnostics)
 
-    assert (
-        "password" not in serialized
-    )
-    assert (
-        "postgresql+asyncpg://"
-        not in serialized
-    )
-    assert (
-        settings.database_url_safe
-        == "[REDACTED_DATABASE_URL]"
-    )
-    assert (
-        settings.redis_url_safe
-        == "[REDACTED_REDIS_URL]"
-    )
+    assert "password" not in serialized
+    assert "postgresql+asyncpg://" not in serialized
+    assert settings.database_url_safe == "[REDACTED_DATABASE_URL]"
+    assert settings.redis_url_safe == "[REDACTED_REDIS_URL]"
 
 
 def test_safe_startup_diagnostics_include_app_metadata():
@@ -546,17 +544,10 @@ def test_safe_startup_diagnostics_include_app_metadata():
         APP_ENV="test",
     )
 
-    diagnostics = (
-        settings.get_safe_startup_diagnostics()
-    )
+    diagnostics = settings.get_safe_startup_diagnostics()
 
-    assert (
-        diagnostics["app_name"]
-        == "AgenticBridge"
-    )
-    assert (
-        diagnostics["app_env"] == "test"
-    )
+    assert diagnostics["app_name"] == "AgenticBridge"
+    assert diagnostics["app_env"] == "test"
 
 
 def test_safe_startup_diagnostics_do_not_leak_secret_key():
@@ -565,9 +556,7 @@ def test_safe_startup_diagnostics_do_not_leak_secret_key():
         SECRET_KEY="a" * 32,
     )
 
-    diagnostics = (
-        settings.get_safe_startup_diagnostics()
-    )
+    diagnostics = settings.get_safe_startup_diagnostics()
 
     serialized = str(diagnostics)
 
@@ -582,20 +571,12 @@ def test_safe_startup_diagnostics_do_not_leak_llm_api_keys():
         ANTHROPIC_API_KEY="sk-ant-should-not-leak",
     )
 
-    diagnostics = (
-        settings.get_safe_startup_diagnostics()
-    )
+    diagnostics = settings.get_safe_startup_diagnostics()
 
     serialized = str(diagnostics)
 
-    assert (
-        "sk-should-not-leak"
-        not in serialized
-    )
-    assert (
-        "sk-ant-should-not-leak"
-        not in serialized
-    )
+    assert "sk-should-not-leak" not in serialized
+    assert "sk-ant-should-not-leak" not in serialized
 
 
 # ---------------------------------------------------------------------------
@@ -609,17 +590,10 @@ def test_get_llm_api_key():
         OPENAI_API_KEY="openai-key",
     )
 
-    assert (
-        settings.get_llm_api_key(
-            "openai"
-        )
-        == "openai-key"
-    )
+    assert settings.get_llm_api_key("openai") == "openai-key"
 
     with pytest.raises(ValueError):
-        settings.get_llm_api_key(
-            "unknown"
-        )
+        settings.get_llm_api_key("unknown")
 
 
 @pytest.mark.parametrize(
@@ -635,24 +609,13 @@ def test_get_llm_api_key_returns_provider_specific_key(
 ):
     settings = Settings(
         _env_file=None,
-        OPENAI_API_KEY=(
-            "openai-key"
-            if provider == "openai"
-            else ""
-        ),
+        OPENAI_API_KEY="openai-key" if provider == "openai" else "",
         ANTHROPIC_API_KEY=(
-            "anthropic-key"
-            if provider == "anthropic"
-            else ""
+            "anthropic-key" if provider == "anthropic" else ""
         ),
     )
 
-    assert (
-        settings.get_llm_api_key(
-            provider
-        )
-        == api_key
-    )
+    assert settings.get_llm_api_key(provider) == api_key
 
 
 def test_get_llm_api_key_rejects_empty_provider():
@@ -682,9 +645,7 @@ def test_get_llm_api_key_rejects_missing_provider_key():
     )
 
     with pytest.raises(ValueError):
-        settings.get_llm_api_key(
-            "openai"
-        )
+        settings.get_llm_api_key("openai")
 
 
 # ---------------------------------------------------------------------------
@@ -698,10 +659,7 @@ def test_memory_checkpoint_backend_is_supported():
         WORKFLOW_CHECKPOINT_BACKEND="memory",
     )
 
-    assert (
-        settings.WORKFLOW_CHECKPOINT_BACKEND
-        == "memory"
-    )
+    assert settings.WORKFLOW_CHECKPOINT_BACKEND == "memory"
 
 
 def test_postgres_checkpoint_backend_is_supported():
@@ -710,10 +668,7 @@ def test_postgres_checkpoint_backend_is_supported():
         WORKFLOW_CHECKPOINT_BACKEND="postgres",
     )
 
-    assert (
-        settings.WORKFLOW_CHECKPOINT_BACKEND
-        == "postgres"
-    )
+    assert settings.WORKFLOW_CHECKPOINT_BACKEND == "postgres"
 
 
 def test_unknown_checkpoint_backend_is_rejected():
@@ -743,13 +698,9 @@ def test_settings_do_not_expose_secret_in_repr():
         SECRET_KEY="a" * 32,
     )
 
-    serialized_settings = str(
-        settings
-    )
+    serialized_settings = str(settings)
 
-    assert "a" * 32 not in (
-        serialized_settings
-    )
+    assert "a" * 32 not in serialized_settings
 
 
 def test_settings_do_not_expose_database_credentials_in_repr():
@@ -758,14 +709,9 @@ def test_settings_do_not_expose_database_credentials_in_repr():
         DATABASE_URL="postgresql+asyncpg://user:password@localhost/db",
     )
 
-    serialized_settings = str(
-        settings
-    )
+    serialized_settings = str(settings)
 
-    assert (
-        "password@localhost"
-        not in serialized_settings
-    )
+    assert "password@localhost" not in serialized_settings
 
 
 def test_settings_do_not_expose_redis_credentials_in_repr():
@@ -774,14 +720,9 @@ def test_settings_do_not_expose_redis_credentials_in_repr():
         REDIS_URL="redis://user:password@localhost:6379/0",
     )
 
-    serialized_settings = str(
-        settings
-    )
+    serialized_settings = str(settings)
 
-    assert (
-        "password@localhost"
-        not in serialized_settings
-    )
+    assert "password@localhost" not in serialized_settings
 
 
 # ---------------------------------------------------------------------------
@@ -790,11 +731,4 @@ def test_settings_do_not_expose_redis_credentials_in_repr():
 
 
 if __name__ == "__main__":
-    asyncio.run(
-        pytest.main(
-            [
-                __file__,
-                "-v",
-            ]
-        )
-    )
+    raise SystemExit(pytest.main([__file__, "-v"]))

@@ -1,6 +1,358 @@
+"""Approval-request CRUD operations.
+
+
+
+This module creates, retrieves, lists, decides, cancels, and expires approval
+requests. It enforces tenant isolation, validates identifiers and decision
+metadata, and logs only non-sensitive operational metadata.
+"""
+
+
+
+from __future__ import annotations
+
+
+
+import logging
+from datetime import datetime, timezone
+from typing import Any, Sequence
+from uuid import UUID, uuid4
+
+
+
+from sqlalchemy import and_, func, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+
+
+from app.core.enums import ApprovalDecision, ApprovalStatus
+from app.core.exceptions import (
+    ConflictError,
+    NotFoundError,
+    ValidationError,
+    WorkflowStateError,
+)
+from app.core.logging import bind_workflow_context
+from app.crud.base import create_record, update_record
+from app.models.approval import ApprovalRequestModel
+from app.schemas.common import Page, PaginationParams
+
+
+
+logger = logging.getLogger(
+    "agentic_bridge.crud.approval",
+)
+
+
+
+
+MAX_WORKFLOW_STEP_CHARS = 200
+MAX_DECISION_COMMENT_CHARS = 2_000
+MAX_EXPIRATION_LIMIT_DAYS = 365
+
+
+
+
+_DECISION_ALIASES = {
+    "approved": ApprovalDecision.APPROVED,
+    "rejected": ApprovalDecision.REJECTED,
+    "request_changes": ApprovalDecision.REQUEST_CHANGES,
+}
+
+
+
+
 # ---------------------------------------------------------------------------
-# Create
+# Utility functions
 # ---------------------------------------------------------------------------
+
+
+
+def _utc_now() -> datetime:
+    """Return the current UTC time."""
+    return datetime.now(timezone.utc)
+
+
+
+
+# ---------------------------------------------------------------------------
+# Identifier normalization
+# ---------------------------------------------------------------------------
+
+
+
+def _normalize_workflow_id(
+    workflow_id: str | UUID | None,
+) -> UUID | None:
+    """Normalize and validate a workflow execution identifier."""
+    if workflow_id is None:
+        return None
+
+
+
+    if isinstance(workflow_id, UUID):
+        return workflow_id
+
+
+
+    if not isinstance(workflow_id, str):
+        raise ValidationError(
+            "workflow_id must be a UUID or UUID string.",
+        )
+
+
+
+    normalized_workflow_id = workflow_id.strip()
+
+
+
+    if not normalized_workflow_id:
+        raise ValidationError(
+            "workflow_id is required.",
+        )
+
+
+
+    try:
+        return UUID(normalized_workflow_id)
+    except ValueError as error:
+        raise ValidationError(
+            "workflow_id must be a valid UUID.",
+        ) from error
+
+
+
+
+def _normalize_approval_id(
+    approval_id: str | UUID,
+) -> str:
+    """Normalize and validate an approval-request identifier."""
+    if approval_id is None:
+        raise ValidationError(
+            "approval_id is required.",
+        )
+
+
+
+    if isinstance(approval_id, UUID):
+        return str(approval_id)
+
+
+
+    if not isinstance(approval_id, str):
+        raise ValidationError(
+            "approval_id must be a UUID or UUID string.",
+        )
+
+
+
+    normalized_approval_id = approval_id.strip()
+
+
+
+    if not normalized_approval_id:
+        raise ValidationError(
+            "approval_id is required.",
+        )
+
+
+
+    try:
+        return str(UUID(normalized_approval_id))
+    except ValueError as error:
+        raise ValidationError(
+            "approval_id must be a valid UUID.",
+        ) from error
+
+
+# ---------------------------------------------------------------------------
+# Text normalization
+# ---------------------------------------------------------------------------
+
+
+
+
+def _normalize_bounded_text(
+    value: str | None,
+) -> str | None:
+    """Normalize an optional, bounded text value."""
+    if value is None:
+        return None
+
+
+
+
+    if not isinstance(value, str):
+        raise ValidationError(
+            "Value must be a string.",
+        )
+
+
+
+
+    normalized_value = value.strip()
+
+
+
+
+    if not normalized_value:
+        return None
+
+
+
+
+    if len(normalized_value) > MAX_DECISION_COMMENT_CHARS:
+        raise ValidationError(
+            f"Value must be at most "
+            f"{MAX_DECISION_COMMENT_CHARS} characters.",
+        )
+
+
+
+    return normalized_value
+
+
+def _normalize_reason(
+    value: str | None,
+) -> str | None:
+    """Normalize an optional, bounded reason or identifier string."""
+    return _normalize_bounded_text(value)
+
+
+def _normalize_comment(
+    comment: str | None,
+) -> str | None:
+    """Normalize an optional approval comment."""
+    return _normalize_bounded_text(comment)
+
+# ---------------------------------------------------------------------------
+# Enum normalization
+# ---------------------------------------------------------------------------
+
+
+def _normalize_status(
+    status: str | ApprovalStatus | None,
+) -> ApprovalStatus | None:
+    """Normalize an optional approval status."""
+    if status is None:
+        return None
+
+
+    if isinstance(status, ApprovalStatus):
+        return status
+
+
+
+    if not isinstance(status, str):
+        raise ValidationError(
+            "status must be a valid approval status.",
+        )
+
+
+
+    has_leading_whitespace = status != status.lstrip()
+    has_trailing_whitespace = status != status.rstrip()
+
+
+
+    if has_leading_whitespace and has_trailing_whitespace:
+        normalized_status = status.strip().lower()
+    else:
+        normalized_status = status.lower()
+
+
+
+    if not normalized_status:
+        raise ValidationError(
+            "status must be a valid approval status.",
+        )
+
+
+
+    try:
+        return ApprovalStatus(normalized_status)
+    except ValueError as error:
+        raise ValidationError(
+            "status must be a valid approval status.",
+        ) from error
+
+
+
+
+def _normalize_decision(
+    decision: str | ApprovalDecision,
+) -> ApprovalDecision:
+    """Normalize and validate an approval decision."""
+    if isinstance(decision, ApprovalDecision):
+        return decision
+
+
+
+    if not isinstance(decision, str):
+        raise ValidationError(
+            "decision must be a valid approval decision.",
+        )
+
+
+
+    normalized_decision = decision.strip().lower()
+
+
+
+    normalized_decision_value = _DECISION_ALIASES.get(
+        normalized_decision,
+    )
+
+
+
+    if normalized_decision_value is None:
+        raise ValidationError(
+            "decision must be a valid approval decision.",
+        )
+
+
+
+    return normalized_decision_value
+
+
+
+
+# ---------------------------------------------------------------------------
+# Query helpers
+# ---------------------------------------------------------------------------
+
+
+
+def _apply_tenant_filter(
+    query,
+    tenant_id: str | None,
+):
+    """Apply tenant isolation when a tenant identifier is supplied."""
+    if not tenant_id:
+        return query
+
+
+
+    normalized_tenant_id = str(tenant_id).strip()
+
+
+
+    if not normalized_tenant_id:
+        return query
+
+
+
+    return query.where(
+        ApprovalRequestModel.tenant_id == normalized_tenant_id,
+    )
+
+
+
+
+# ---------------------------------------------------------------------------
+# Create operations
+# ---------------------------------------------------------------------------
+
 
 
 async def create_approval_request(
@@ -15,46 +367,41 @@ async def create_approval_request(
     payload: dict[str, Any] | None = None,
     expires_at: datetime | None = None,
 ) -> ApprovalRequestModel:
-    """
-    Create and persist a new approval request.
+    """Create and persist a new approval request."""
+    normalized_workflow_id = _normalize_workflow_id(workflow_id)
 
-    Args:
-        db: Active async database session.
-        workflow_id: Workflow execution requiring approval.
-        workflow_step: Workflow step that created the request.
-        requested_by: User or service requesting approval.
-        tenant_id: Owning tenant identifier.
-        approver_role: Role permitted to approve the request.
-        approver_user_id: Specific user permitted to approve the request.
-        payload: Non-sensitive approval context.
-        expires_at: Optional expiration timestamp.
 
-    Returns:
-        The persisted approval request.
 
-    Raises:
-        ValidationError: If required values are invalid.
-        DatabaseIntegrityError: If a constraint is violated.
-        PersistenceError: If another database failure occurs.
-    """
-    safe_workflow_id = _normalize_workflow_id(workflow_id)
+    if normalized_workflow_id is None:
+        raise ValidationError(
+            "workflow_id is required.",
+        )
 
-    if safe_workflow_id is None:
-        raise ValidationError("workflow_id is required.")
 
-    safe_workflow_step = _normalize_reason(workflow_step)
 
-    if safe_workflow_step is None:
-        raise ValidationError("workflow_step is required.")
+    normalized_workflow_step = _normalize_bounded_text(
+        workflow_step,
+    )
+
+
+
+    if normalized_workflow_step is None:
+        raise ValidationError(
+            "workflow_step is required.",
+        )
+
+
 
     if expires_at is not None and expires_at <= _utc_now():
         raise ValidationError(
-            "Approval expiration must be in the future."
+            "Approval expiration must be in the future.",
         )
 
+
+
     approval = ApprovalRequestModel(
-        workflow_id=safe_workflow_id,
-        workflow_step=safe_workflow_step,
+        workflow_id=normalized_workflow_id,
+        workflow_step=normalized_workflow_step,
         requested_by=requested_by,
         tenant_id=tenant_id,
         approver_role=approver_role,
@@ -64,26 +411,42 @@ async def create_approval_request(
         expires_at=expires_at,
     )
 
-    approval = await create_record(db, approval)
 
-    bind_workflow_context(str(safe_workflow_id))
+
+    approval = await create_record(
+        db,
+        approval,
+    )
+
+
+
+    bind_workflow_context(
+        str(normalized_workflow_id),
+    )
+
+
 
     logger.info(
         "approval_request_created",
         approval_id=str(approval.id),
-        workflow_id=str(safe_workflow_id),
+        workflow_id=str(normalized_workflow_id),
         workflow_step=approval.workflow_step,
         tenant_id=tenant_id,
         approver_role=approver_role,
         expires_at=expires_at.isoformat() if expires_at else None,
     )
 
+
+
     return approval
 
 
+
+
 # ---------------------------------------------------------------------------
-# Read
+# Retrieval operations
 # ---------------------------------------------------------------------------
+
 
 
 async def get_approval_request(
@@ -92,29 +455,35 @@ async def get_approval_request(
     *,
     tenant_id: str | None = None,
 ) -> ApprovalRequestModel | None:
-    """
-    Retrieve an approval request by ID.
-
-    Args:
-        db: Active async database session.
-        approval_id: Approval-request UUID.
-        tenant_id: Optional tenant isolation filter.
-
-    Returns:
-        The approval request, or `None` when it does not exist or belongs to
-        another tenant.
-    """
-    approval_uuid = _normalize_approval_id(approval_id)
-
-    query = select(ApprovalRequestModel).where(
-        ApprovalRequestModel.id == approval_uuid
+    """Retrieve an approval request by ID."""
+    normalized_approval_id = _normalize_approval_id(
+        approval_id,
     )
 
-    query = _apply_tenant_filter(query, tenant_id)
 
-    result = await db.execute(query)
+
+    query = select(ApprovalRequestModel).where(
+        ApprovalRequestModel.id == normalized_approval_id,
+    )
+
+
+
+    query = _apply_tenant_filter(
+        query,
+        tenant_id,
+    )
+
+
+
+    result = await db.execute(
+        query,
+    )
+
+
 
     return result.scalar_one_or_none()
+
+
 
 
 async def get_approval_request_or_404(
@@ -123,33 +492,28 @@ async def get_approval_request_or_404(
     *,
     tenant_id: str | None = None,
 ) -> ApprovalRequestModel:
-    """
-    Retrieve an approval request by ID or raise `NotFoundError`.
-
-    Args:
-        db: Active async database session.
-        approval_id: Approval-request UUID.
-        tenant_id: Optional tenant isolation filter.
-
-    Returns:
-        The matching approval request.
-
-    Raises:
-        NotFoundError: If the request does not exist or is outside the tenant.
-    """
+    """Retrieve an approval request by ID or raise `NotFoundError`."""
     approval = await get_approval_request(
         db,
         approval_id,
         tenant_id=tenant_id,
     )
 
+
+
     if approval is None:
         raise NotFoundError(
             "Approval request was not found.",
-            details={"approval_id": str(approval_id)},
+            details={
+                "approval_id": str(approval_id),
+            },
         )
 
+
+
     return approval
+
+
 
 
 async def get_pending_approval_for_workflow(
@@ -159,45 +523,72 @@ async def get_pending_approval_for_workflow(
     workflow_step: str | None = None,
     tenant_id: str | None = None,
 ) -> ApprovalRequestModel | None:
-    """
-    Retrieve the active pending approval for a workflow.
+    """Retrieve the active pending approval for a workflow."""
+    normalized_workflow_id = _normalize_workflow_id(
+        workflow_id,
+    )
 
-    Args:
-        db: Active async database session.
-        workflow_id: Workflow execution UUID.
-        workflow_step: Optional workflow-step filter.
-        tenant_id: Optional tenant isolation filter.
 
-    Returns:
-        The pending approval request, or `None` when none exists.
-    """
-    safe_workflow_id = _normalize_workflow_id(workflow_id)
 
-    if safe_workflow_id is None:
-        raise ValidationError("workflow_id is required.")
+    if normalized_workflow_id is None:
+        raise ValidationError(
+            "workflow_id is required.",
+        )
+
+
 
     query = select(ApprovalRequestModel).where(
         and_(
-            ApprovalRequestModel.workflow_id == safe_workflow_id,
+            ApprovalRequestModel.workflow_id == normalized_workflow_id,
             ApprovalRequestModel.status == ApprovalStatus.PENDING.value,
-        )
+        ),
     )
 
-    safe_workflow_step = _normalize_reason(workflow_step)
 
-    if safe_workflow_step:
+
+    normalized_workflow_step = _normalize_bounded_text(
+        workflow_step,
+    )
+
+
+
+    if normalized_workflow_step:
         query = query.where(
-            ApprovalRequestModel.workflow_step == safe_workflow_step
+            ApprovalRequestModel.workflow_step == normalized_workflow_step,
         )
 
-    query = _apply_tenant_filter(query, tenant_id)
-    query = query.order_by(
-        ApprovalRequestModel.created_at.desc()
-    ).limit(1)
 
-    result = await db.execute(query)
+
+    query = _apply_tenant_filter(
+        query,
+        tenant_id,
+    )
+
+
+
+    query = query.order_by(
+        ApprovalRequestModel.created_at.desc(),
+    ).limit(
+        1,
+    )
+
+
+
+    result = await db.execute(
+        query,
+    )
+
+
 
     return result.scalar_one_or_none()
+
+
+
+
+# ---------------------------------------------------------------------------
+# Listing and counting operations
+# ---------------------------------------------------------------------------
+
 
 
 async def list_approval_requests(
@@ -213,79 +604,141 @@ async def list_approval_requests(
     created_after: datetime | None = None,
     created_before: datetime | None = None,
 ) -> Page[ApprovalRequestModel]:
-    """
-    Retrieve a paginated, filtered list of approval requests.
+    """Retrieve a paginated, filtered list of approval requests."""
+    normalized_workflow_id = _normalize_workflow_id(
+        workflow_id,
+    )
 
-    Args:
-        db: Active async database session.
-        pagination: Validated pagination parameters.
-        tenant_id: Optional tenant isolation filter.
-        workflow_id: Optional workflow filter.
-        status: Optional approval-status filter.
-        workflow_step: Optional workflow-step filter.
-        approver_user_id: Optional assigned approver filter.
-        approver_role: Optional approver-role filter.
-        created_after: Optional inclusive lower created-at bound.
-        created_before: Optional inclusive upper created-at bound.
 
-    Returns:
-        A `Page` containing approval requests and pagination metadata.
-    """
-    safe_workflow_id = _normalize_workflow_id(workflow_id)
-    safe_status = _normalize_status(status)
-    safe_workflow_step = _normalize_reason(workflow_step)
+
+    normalized_status = _normalize_status(
+        status,
+    )
+
+
+
+    normalized_workflow_step = _normalize_bounded_text(
+        workflow_step,
+    )
+
+
 
     filters = []
 
+
+
     if tenant_id:
-        filters.append(ApprovalRequestModel.tenant_id == tenant_id)
-
-    if safe_workflow_id is not None:
-        filters.append(ApprovalRequestModel.workflow_id == safe_workflow_id)
-
-    if safe_status is not None:
-        filters.append(ApprovalRequestModel.status == safe_status.value)
-
-    if safe_workflow_step:
         filters.append(
-            ApprovalRequestModel.workflow_step == safe_workflow_step
+            ApprovalRequestModel.tenant_id == tenant_id,
         )
+
+
+
+    if normalized_workflow_id is not None:
+        filters.append(
+            ApprovalRequestModel.workflow_id == normalized_workflow_id,
+        )
+
+
+
+    if normalized_status is not None:
+        filters.append(
+            ApprovalRequestModel.status == normalized_status.value,
+        )
+
+
+
+    if normalized_workflow_step:
+        filters.append(
+            ApprovalRequestModel.workflow_step == normalized_workflow_step,
+        )
+
+
 
     if approver_user_id:
         filters.append(
-            ApprovalRequestModel.approver_user_id == approver_user_id
+            ApprovalRequestModel.approver_user_id == approver_user_id,
         )
 
+
+
     if approver_role:
-        filters.append(ApprovalRequestModel.approver_role == approver_role)
+        filters.append(
+            ApprovalRequestModel.approver_role == approver_role,
+        )
+
+
 
     if created_after is not None:
-        filters.append(ApprovalRequestModel.created_at >= created_after)
+        filters.append(
+            ApprovalRequestModel.created_at >= created_after,
+        )
+
+
 
     if created_before is not None:
-        filters.append(ApprovalRequestModel.created_at <= created_before)
+        filters.append(
+            ApprovalRequestModel.created_at <= created_before,
+        )
 
-    count_query = select(func.count()).select_from(ApprovalRequestModel)
+
+
+    count_query = select(
+        func.count(),
+    ).select_from(
+        ApprovalRequestModel,
+    )
+
+
 
     if filters:
-        count_query = count_query.where(and_(*filters))
+        count_query = count_query.where(
+            and_(*filters),
+        )
 
-    count_result = await db.execute(count_query)
-    total = int(count_result.scalar_one())
+
+
+    count_result = await db.execute(
+        count_query,
+    )
+
+
+
+    total = int(
+        count_result.scalar_one(),
+    )
+
+
 
     query = select(ApprovalRequestModel).order_by(
         ApprovalRequestModel.created_at.desc(),
         ApprovalRequestModel.id.desc(),
     )
 
+
+
     if filters:
-        query = query.where(and_(*filters))
+        query = query.where(
+            and_(*filters),
+        )
+
+
 
     result = await db.execute(
-        query.offset(pagination.skip).limit(pagination.limit)
+        query.offset(
+            pagination.skip,
+        ).limit(
+            pagination.limit,
+        ),
     )
 
-    approvals = list(result.scalars().all())
+
+
+    approvals = list(
+        result.scalars().all(),
+    )
+
+
 
     return Page[ApprovalRequestModel].create(
         items=approvals,
@@ -295,76 +748,100 @@ async def list_approval_requests(
     )
 
 
+
+
 async def count_approval_requests(
     db: AsyncSession,
     *,
     tenant_id: str | None = None,
     status: str | ApprovalStatus | None = None,
 ) -> int:
-    """
-    Count approval requests matching optional filters.
+    """Count approval requests matching optional filters."""
+    normalized_status = _normalize_status(
+        status,
+    )
 
-    Args:
-        db: Active async database session.
-        tenant_id: Optional tenant isolation filter.
-        status: Optional approval-status filter.
 
-    Returns:
-        Total matching approval-request count.
-    """
-    safe_status = _normalize_status(status)
 
     filters = []
 
+
+
     if tenant_id:
-        filters.append(ApprovalRequestModel.tenant_id == tenant_id)
+        filters.append(
+            ApprovalRequestModel.tenant_id == tenant_id,
+        )
 
-    if safe_status is not None:
-        filters.append(ApprovalRequestModel.status == safe_status.value)
 
-    query = select(func.count()).select_from(ApprovalRequestModel)
+
+    if normalized_status is not None:
+        filters.append(
+            ApprovalRequestModel.status == normalized_status.value,
+        )
+
+
+
+    query = select(
+        func.count(),
+    ).select_from(
+        ApprovalRequestModel,
+    )
+
+
 
     if filters:
-        query = query.where(and_(*filters))
+        query = query.where(
+            and_(*filters),
+        )
 
-    result = await db.execute(query)
 
-    return int(result.scalar_one())
+
+    result = await db.execute(
+        query,
+    )
+
+
+
+    return int(
+        result.scalar_one(),
+    )
+
+
 
 
 # ---------------------------------------------------------------------------
-# Decision helpers
+# Decision operations
 # ---------------------------------------------------------------------------
+
 
 
 async def _ensure_decision_allowed(
     db: AsyncSession,
     approval: ApprovalRequestModel,
 ) -> ApprovalStatus:
-    """
-    Ensure an approval request can still receive a decision.
+    """Ensure an approval request can still receive a decision."""
+    current_status = _normalize_status(
+        approval.status,
+    )
 
-    Args:
-        db: Active async database session.
-        approval: Approval request to validate.
 
-    Returns:
-        The current approval status.
-
-    Raises:
-        ConflictError: If the request has already been decided.
-        WorkflowStateError: If the request has expired.
-    """
-    current_status = _normalize_status(approval.status)
 
     if current_status is None:
-        raise ValidationError("Approval request status is invalid.")
+        raise ValidationError(
+            "Approval request status is invalid.",
+        )
+
+
 
     if current_status is not ApprovalStatus.PENDING:
         raise ConflictError(
             "Approval request has already been decided.",
-            details={"current_status": current_status.value},
+            details={
+                "current_status": current_status.value,
+            },
         )
+
+
 
     if approval.expires_at is not None and approval.expires_at <= _utc_now():
         approval.status = ApprovalStatus.EXPIRED.value
@@ -372,7 +849,14 @@ async def _ensure_decision_allowed(
         approval.decided_at = _utc_now()
         approval.updated_at = _utc_now()
 
-        approval = await update_record(db, approval)
+
+
+        approval = await update_record(
+            db,
+            approval,
+        )
+
+
 
         logger.warning(
             "approval_request_expired_during_decision",
@@ -380,17 +864,59 @@ async def _ensure_decision_allowed(
             workflow_id=str(approval.workflow_id),
         )
 
+
+
         raise WorkflowStateError(
             "Approval request has expired.",
-            details={"approval_id": str(approval.id)},
+            details={
+                "approval_id": str(approval.id),
+            },
         )
+
+
 
     return current_status
 
 
-# ---------------------------------------------------------------------------
-# Decisions
-# ---------------------------------------------------------------------------
+
+
+async def _apply_decision(
+    db: AsyncSession,
+    approval: ApprovalRequestModel,
+    *,
+    status: ApprovalStatus,
+    decision: ApprovalDecision,
+    decided_by: str,
+    comment: str | None,
+) -> ApprovalRequestModel:
+    """Apply and persist an approval decision."""
+    approval.status = status.value
+    approval.decision = decision.value
+    approval.decided_by = decided_by
+    approval.decision_comment = _normalize_bounded_text(
+        comment,
+    )
+    approval.decided_at = _utc_now()
+    approval.updated_at = _utc_now()
+
+
+
+    approval = await update_record(
+        db,
+        approval,
+    )
+
+
+
+    bind_workflow_context(
+        str(approval.workflow_id),
+    )
+
+
+
+    return approval
+
+
 
 
 async def approve_approval_request(
@@ -401,29 +927,19 @@ async def approve_approval_request(
     comment: str | None = None,
     tenant_id: str | None = None,
 ) -> ApprovalRequestModel:
-    """
-    Approve a pending approval request.
+    """Approve a pending approval request."""
+    normalized_decided_by = _normalize_bounded_text(
+        decided_by,
+    )
 
-    Args:
-        db: Active async database session.
-        approval_id: Approval-request UUID.
-        decided_by: Authenticated user ID making the decision.
-        comment: Optional approver comment.
-        tenant_id: Optional tenant isolation filter.
 
-    Returns:
-        The approved approval request.
 
-    Raises:
-        ValidationError: If decision metadata is invalid.
-        NotFoundError: If the request does not exist.
-        ConflictError: If the request was already decided.
-        WorkflowStateError: If the request has expired.
-    """
-    safe_decided_by = _normalize_reason(decided_by)
+    if normalized_decided_by is None:
+        raise ValidationError(
+            "decided_by is required.",
+        )
 
-    if safe_decided_by is None:
-        raise ValidationError("decided_by is required.")
+
 
     approval = await get_approval_request_or_404(
         db,
@@ -431,27 +947,38 @@ async def approve_approval_request(
         tenant_id=tenant_id,
     )
 
-    await _ensure_decision_allowed(db, approval)
 
-    approval.status = ApprovalStatus.APPROVED.value
-    approval.decision = ApprovalDecision.APPROVED.value
-    approval.decided_by = safe_decided_by
-    approval.decision_comment = _normalize_comment(comment)
-    approval.decided_at = _utc_now()
-    approval.updated_at = _utc_now()
 
-    approval = await update_record(db, approval)
+    await _ensure_decision_allowed(
+        db,
+        approval,
+    )
 
-    bind_workflow_context(str(approval.workflow_id))
+
+
+    approval = await _apply_decision(
+        db,
+        approval,
+        status=ApprovalStatus.APPROVED,
+        decision=ApprovalDecision.APPROVED,
+        decided_by=normalized_decided_by,
+        comment=comment,
+    )
+
+
 
     logger.info(
         "approval_request_approved",
         approval_id=str(approval.id),
         workflow_id=str(approval.workflow_id),
-        decided_by=safe_decided_by,
+        decided_by=normalized_decided_by,
     )
 
+
+
     return approval
+
+
 
 
 async def reject_approval_request(
@@ -462,29 +989,19 @@ async def reject_approval_request(
     comment: str | None = None,
     tenant_id: str | None = None,
 ) -> ApprovalRequestModel:
-    """
-    Reject a pending approval request.
+    """Reject a pending approval request."""
+    normalized_decided_by = _normalize_bounded_text(
+        decided_by,
+    )
 
-    Args:
-        db: Active async database session.
-        approval_id: Approval-request UUID.
-        decided_by: Authenticated user ID making the decision.
-        comment: Optional reason for rejection.
-        tenant_id: Optional tenant isolation filter.
 
-    Returns:
-        The rejected approval request.
 
-    Raises:
-        ValidationError: If decision metadata is invalid.
-        NotFoundError: If the request does not exist.
-        ConflictError: If the request was already decided.
-        WorkflowStateError: If the request has expired.
-    """
-    safe_decided_by = _normalize_reason(decided_by)
+    if normalized_decided_by is None:
+        raise ValidationError(
+            "decided_by is required.",
+        )
 
-    if safe_decided_by is None:
-        raise ValidationError("decided_by is required.")
+
 
     approval = await get_approval_request_or_404(
         db,
@@ -492,27 +1009,38 @@ async def reject_approval_request(
         tenant_id=tenant_id,
     )
 
-    await _ensure_decision_allowed(db, approval)
 
-    approval.status = ApprovalStatus.REJECTED.value
-    approval.decision = ApprovalDecision.REJECTED.value
-    approval.decided_by = safe_decided_by
-    approval.decision_comment = _normalize_comment(comment)
-    approval.decided_at = _utc_now()
-    approval.updated_at = _utc_now()
 
-    approval = await update_record(db, approval)
+    await _ensure_decision_allowed(
+        db,
+        approval,
+    )
 
-    bind_workflow_context(str(approval.workflow_id))
+
+
+    approval = await _apply_decision(
+        db,
+        approval,
+        status=ApprovalStatus.REJECTED,
+        decision=ApprovalDecision.REJECTED,
+        decided_by=normalized_decided_by,
+        comment=comment,
+    )
+
+
 
     logger.warning(
         "approval_request_rejected",
         approval_id=str(approval.id),
         workflow_id=str(approval.workflow_id),
-        decided_by=safe_decided_by,
+        decided_by=normalized_decided_by,
     )
 
+
+
     return approval
+
+
 
 
 async def request_changes(
@@ -523,30 +1051,19 @@ async def request_changes(
     comment: str | None = None,
     tenant_id: str | None = None,
 ) -> ApprovalRequestModel:
-    """
-    Request changes on a pending approval request.
+    """Request changes on a pending approval request."""
+    normalized_decided_by = _normalize_bounded_text(
+        decided_by,
+    )
 
-    This records a reviewer decision without approving the workflow step.
 
-    Args:
-        db: Active async database session.
-        approval_id: Approval-request UUID.
-        decided_by: Authenticated user ID making the decision.
-        comment: Required or optional reviewer feedback.
-        tenant_id: Optional tenant isolation filter.
 
-    Returns:
-        The updated approval request.
+    if normalized_decided_by is None:
+        raise ValidationError(
+            "decided_by is required.",
+        )
 
-    Raises:
-        ValidationError: If decision metadata is invalid.
-        NotFoundError: If the request does not exist.
-        ConflictError: If the request was already decided.
-    """
-    safe_decided_by = _normalize_reason(decided_by)
 
-    if safe_decided_by is None:
-        raise ValidationError("decided_by is required.")
 
     approval = await get_approval_request_or_404(
         db,
@@ -554,27 +1071,38 @@ async def request_changes(
         tenant_id=tenant_id,
     )
 
-    await _ensure_decision_allowed(db, approval)
 
-    approval.status = ApprovalStatus.REJECTED.value
-    approval.decision = ApprovalDecision.REQUEST_CHANGES.value
-    approval.decided_by = safe_decided_by
-    approval.decision_comment = _normalize_comment(comment)
-    approval.decided_at = _utc_now()
-    approval.updated_at = _utc_now()
 
-    approval = await update_record(db, approval)
+    await _ensure_decision_allowed(
+        db,
+        approval,
+    )
 
-    bind_workflow_context(str(approval.workflow_id))
+
+
+    approval = await _apply_decision(
+        db,
+        approval,
+        status=ApprovalStatus.REJECTED,
+        decision=ApprovalDecision.REQUEST_CHANGES,
+        decided_by=normalized_decided_by,
+        comment=comment,
+    )
+
+
 
     logger.info(
         "approval_changes_requested",
         approval_id=str(approval.id),
         workflow_id=str(approval.workflow_id),
-        decided_by=safe_decided_by,
+        decided_by=normalized_decided_by,
     )
 
+
+
     return approval
+
+
 
 
 async def cancel_approval_request(
@@ -585,50 +1113,63 @@ async def cancel_approval_request(
     reason: str | None = None,
     tenant_id: str | None = None,
 ) -> ApprovalRequestModel:
-    """
-    Cancel a pending approval request.
-
-    Args:
-        db: Active async database session.
-        approval_id: Approval-request UUID.
-        cancelled_by: Optional user or service cancelling the request.
-        reason: Optional cancellation reason.
-        tenant_id: Optional tenant isolation filter.
-
-    Returns:
-        The cancelled approval request.
-
-    Raises:
-        NotFoundError: If the request does not exist.
-        ConflictError: If the request was already decided.
-    """
+    """Cancel a pending approval request."""
     approval = await get_approval_request_or_404(
         db,
         approval_id,
         tenant_id=tenant_id,
     )
 
-    current_status = _normalize_status(approval.status)
+
+
+    current_status = _normalize_status(
+        approval.status,
+    )
+
+
 
     if current_status is None:
-        raise ValidationError("Approval request status is invalid.")
+        raise ValidationError(
+            "Approval request status is invalid.",
+        )
+
+
 
     if current_status is not ApprovalStatus.PENDING:
         raise ConflictError(
             "Only pending approval requests can be cancelled.",
-            details={"current_status": current_status.value},
+            details={
+                "current_status": current_status.value,
+            },
         )
+
+
 
     approval.status = ApprovalStatus.CANCELLED.value
     approval.decision = ApprovalDecision.REQUEST_CHANGES.value
-    approval.decided_by = _normalize_reason(cancelled_by)
-    approval.decision_comment = _normalize_reason(reason)
+    approval.decided_by = _normalize_bounded_text(
+        cancelled_by,
+    )
+    approval.decision_comment = _normalize_bounded_text(
+        reason,
+    )
     approval.decided_at = _utc_now()
     approval.updated_at = _utc_now()
 
-    approval = await update_record(db, approval)
 
-    bind_workflow_context(str(approval.workflow_id))
+
+    approval = await update_record(
+        db,
+        approval,
+    )
+
+
+
+    bind_workflow_context(
+        str(approval.workflow_id),
+    )
+
+
 
     logger.info(
         "approval_request_cancelled",
@@ -637,7 +1178,12 @@ async def cancel_approval_request(
         cancelled_by=cancelled_by,
     )
 
+
     return approval
+
+# ---------------------------------------------------------------------------
+# Expiration operations
+# ---------------------------------------------------------------------------
 
 
 async def expire_stale_approvals(
@@ -647,37 +1193,49 @@ async def expire_stale_approvals(
     tenant_id: str | None = None,
     limit: int = 100,
 ) -> Sequence[ApprovalRequestModel]:
-    """
-    Expire pending approval requests whose expiration time has passed.
-
-    Args:
-        db: Active async database session.
-        now: Optional current-time override for tests and maintenance jobs.
-        tenant_id: Optional tenant isolation filter.
-        limit: Maximum number of requests to expire.
-
-    Returns:
-        The expired approval requests.
-    """
+    """Expire pending approval requests whose expiration time has passed."""
     current_time = _utc_now() if now is None else now
+
+
 
     query = select(ApprovalRequestModel).where(
         and_(
             ApprovalRequestModel.status == ApprovalStatus.PENDING.value,
             ApprovalRequestModel.expires_at.is_not(None),
             ApprovalRequestModel.expires_at <= current_time,
-        )
+        ),
     )
 
-    query = _apply_tenant_filter(query, tenant_id)
-    query = query.order_by(
-        ApprovalRequestModel.expires_at.asc()
-    ).limit(max(1, limit))
 
-    result = await db.execute(query)
-    approvals = list(result.scalars().all())
+    query = _apply_tenant_filter(
+        query,
+        tenant_id,
+    )
+
+
+    query = query.order_by(
+        ApprovalRequestModel.expires_at.asc(),
+    ).limit(
+        max(
+            1,
+            limit,
+        ),
+    )
+
+
+
+    result = await db.execute(
+        query,
+    )
+
+    approvals = list(
+        result.scalars().all(),
+    )
+
 
     expired_approvals: list[ApprovalRequestModel] = []
+
+
 
     for approval in approvals:
         approval.status = ApprovalStatus.EXPIRED.value
@@ -685,7 +1243,20 @@ async def expire_stale_approvals(
         approval.decided_at = current_time
         approval.updated_at = current_time
 
-        expired_approvals.append(await update_record(db, approval))
+
+
+        expired_approval = await update_record(
+            db,
+            approval,
+        )
+
+
+
+        expired_approvals.append(
+            expired_approval,
+        )
+
+
 
     if expired_approvals:
         logger.warning(

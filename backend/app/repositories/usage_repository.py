@@ -12,7 +12,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.exceptions import ValidationError
-from app.models.usage_model import UsageModel
+from app.models.usage import UsageModel
 from app.repositories.base_repository import BaseRepository
 
 

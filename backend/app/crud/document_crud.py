@@ -18,6 +18,7 @@ Non-goals:
   in this module. Those belong in service and worker layers.
 """
 
+
 from __future__ import annotations
 
 import logging
@@ -53,8 +54,25 @@ from app.models.documents import DocumentModel
 logger = logging.getLogger("agentic_bridge.crud.document")
 
 MAX_SEARCH_TERM_LENGTH = 200
-MAX_TAG_COUNT = 25
+MAX_TAG_COUNT = 20
 MAX_TAG_LENGTH = 50
+
+_ALLOWED_DOCUMENT_TYPES = {
+    DocumentType.REQUIREMENTS,
+    DocumentType.ARCHITECTURE,
+    DocumentType.DESIGN,
+    DocumentType.TEST_PLAN,
+}
+
+_ALLOWED_DOCUMENT_STATUSES = {
+    DocumentStatus.UPLOADED,
+    DocumentStatus.UPLOADING,
+    DocumentStatus.PROCESSING,
+    DocumentStatus.PROCESSED,
+    DocumentStatus.INDEXED,
+    DocumentStatus.FAILED,
+    DocumentStatus.ARCHIVED,
+}
 
 
 # ---------------------------------------------------------------------------
@@ -81,83 +99,171 @@ def _normalize_document_id(document_id: str | UUID) -> UUID:
 def _normalize_document_type(
     document_type: str | DocumentType | None,
 ) -> DocumentType | None:
-    """Validate and normalize a document type."""
+    """Validate and normalize an optional document type."""
     if document_type is None:
         return None
 
-    try:
-        return DocumentType(document_type)
-    except ValueError as exc:
+    if isinstance(document_type, DocumentType):
+        if document_type not in _ALLOWED_DOCUMENT_TYPES:
+            raise ValidationError(
+                "document_type must be a supported document type."
+            )
+
+        return document_type
+
+    if not isinstance(document_type, str):
         raise ValidationError(
-            f"Unsupported document type: {document_type}."
-        ) from exc
+            "document_type must be a valid document type."
+        )
+
+    normalized_value = (
+        document_type
+        .strip()
+        .lower()
+        .replace(
+            "-",
+            "_",
+        )
+    )
+
+    if not normalized_value:
+        raise ValidationError(
+            "document_type must be a valid document type."
+        )
+
+    try:
+        document_type_value = DocumentType(normalized_value)
+    except ValueError as error:
+        raise ValidationError(
+            "document_type must be a valid document type."
+        ) from error
+
+    if document_type_value not in _ALLOWED_DOCUMENT_TYPES:
+        raise ValidationError(
+            "document_type must be a supported document type."
+        )
+
+    return document_type_value
 
 
 def _normalize_document_status(
     status: str | DocumentStatus | None,
 ) -> DocumentStatus | None:
-    """Validate and normalize a document status."""
+    """Validate and normalize an optional document status."""
     if status is None:
         return None
 
-    try:
-        return DocumentStatus(status)
-    except ValueError as exc:
-        raise ValidationError(
-            f"Unsupported document status: {status}."
-        ) from exc
-
-
-def _normalize_tags(tags: Sequence[str] | None) -> list[str]:
-    """Normalize, validate, and deduplicate document tags."""
-    if not tags:
-        return []
-
-    normalized: list[str] = []
-    seen: set[str] = set()
-
-    for tag in tags:
-        if not isinstance(tag, str):
-            raise ValidationError("Document tags must be strings.")
-
-        clean_tag = tag.strip().lower()
-
-        if not clean_tag:
-            continue
-
-        if len(clean_tag) > MAX_TAG_LENGTH:
+    if isinstance(status, DocumentStatus):
+        if status not in _ALLOWED_DOCUMENT_STATUSES:
             raise ValidationError(
-                f"Document tags may not exceed {MAX_TAG_LENGTH} characters."
+                "document_status must be a supported document status."
             )
 
-        if clean_tag not in seen:
-            seen.add(clean_tag)
-            normalized.append(clean_tag)
+        return status
 
-    if len(normalized) > MAX_TAG_COUNT:
+    if not isinstance(status, str):
         raise ValidationError(
-            f"A document may not have more than {MAX_TAG_COUNT} tags."
+            "document_status must be a valid document status."
         )
 
-    return normalized
+    normalized_value = status.strip().lower()
+
+    if not normalized_value:
+        raise ValidationError(
+            "document_status must be a valid document status."
+        )
+
+    try:
+        document_status_value = DocumentStatus(normalized_value)
+    except ValueError as error:
+        raise ValidationError(
+            "document_status must be a valid document status."
+        ) from error
+
+    if document_status_value not in _ALLOWED_DOCUMENT_STATUSES:
+        raise ValidationError(
+            "document_status must be a supported document status."
+        )
+
+    return document_status_value
 
 
-def _normalize_search_term(search: str | None) -> str | None:
+def _normalize_tags(
+    tags: list[str] | None,
+) -> list[str]:
+    """Normalize, validate, deduplicate, and bound document tags."""
+    if tags is None:
+        return []
+
+    if not isinstance(tags, list):
+        raise ValidationError(
+            "tags must be a list of strings."
+        )
+
+    normalized_tags: list[str] = []
+    seen_tags: set[str] = set()
+
+    for tag in tags:
+        if tag is None:
+            continue
+
+        if not isinstance(tag, str):
+            raise ValidationError(
+                "Each tag must be a string."
+            )
+
+        normalized_tag = tag.strip().lower()
+
+        if not normalized_tag:
+            continue
+
+        if len(normalized_tag) > MAX_TAG_LENGTH:
+            raise ValidationError(
+                f"Document tags may not exceed "
+                f"{MAX_TAG_LENGTH} characters."
+            )
+
+        if normalized_tag in seen_tags:
+            continue
+
+        seen_tags.add(normalized_tag)
+        normalized_tags.append(normalized_tag)
+
+    if len(normalized_tags) > MAX_TAG_COUNT:
+        raise ValidationError(
+            f"A document may not have more than "
+            f"{MAX_TAG_COUNT} tags."
+        )
+
+    return normalized_tags
+
+
+def _normalize_search_term(
+    search: str | None,
+) -> str | None:
     """Validate and normalize a metadata search term."""
     if search is None:
         return None
 
-    normalized = search.strip()
-
-    if not normalized:
-        return None
-
-    if len(normalized) > MAX_SEARCH_TERM_LENGTH:
+    if not isinstance(search, str):
         raise ValidationError(
-            f"Search term may not exceed {MAX_SEARCH_TERM_LENGTH} characters."
+            "search must be a string."
         )
 
-    return normalized
+    normalized_search = " ".join(
+        search.split(),
+    )
+
+    if not normalized_search:
+        return None
+
+    if len(normalized_search) > MAX_SEARCH_TERM_LENGTH:
+        raise ValidationError(
+            f"Search term may not exceed "
+            f"{MAX_SEARCH_TERM_LENGTH} characters."
+        )
+
+    return normalized_search
 
 
 def _apply_tenant_filter(
@@ -805,3 +911,19 @@ async def delete_document(
         document_id=document_id_value,
         tenant_id=tenant_id,
     )
+
+
+class _CrudModuleFacade:
+    """Compatibility facade for legacy `document_crud` imports."""
+
+    def __init__(self, namespace: dict[str, object]) -> None:
+        self._namespace = namespace
+
+    def __getattr__(self, name: str) -> object:
+        try:
+            return self._namespace[name]
+        except KeyError as error:
+            raise AttributeError(name) from error
+
+
+document_crud = _CrudModuleFacade(globals())

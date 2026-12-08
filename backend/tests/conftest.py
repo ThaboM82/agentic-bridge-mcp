@@ -1,16 +1,23 @@
 ﻿"""
 Shared pytest configuration and fixtures for the AgenticBridge backend.
 
+
 This conftest:
 - Ensures the backend root is importable in every test run.
-- Provides deterministic UUID, tenant, user, execution, and brief fixtures.
+- Loads test environment defaults from .env.test before application
+  imports.
+- Guarantees a strong, test-only SECRET_KEY before application imports.
+- Provides deterministic UUID, tenant, user, execution, and brief
+  fixtures.
 - Provides reusable workflow-state and MCP-principal fixtures.
 - Provides async helpers and event-loop configuration.
 - Registers custom markers for test selection.
 - Prevents accidental network access and external side effects.
 """
 
+
 from __future__ import annotations
+
 
 import asyncio
 import os
@@ -21,44 +28,114 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 from uuid import UUID, uuid4
 
+
 import pytest
 import pytest_asyncio
+
 
 # ---------------------------------------------------------------------------
 # Import-path configuration
 # ---------------------------------------------------------------------------
 
-BACKEND_ROOT = Path(
-    __file__
-).resolve().parents[1]
+
+BACKEND_ROOT = Path(__file__).resolve().parents[1]
+
 
 if str(BACKEND_ROOT) not in sys.path:
-    sys.path.insert(
-        0, str(BACKEND_ROOT)
-    )
+    sys.path.insert(0, str(BACKEND_ROOT))
+
+
+# ---------------------------------------------------------------------------
+# Test environment configuration
+# ---------------------------------------------------------------------------
+
+
+_TEST_ENV_FILE = BACKEND_ROOT / ".env.test"
+
+_MIN_TEST_SECRET_LENGTH = 32
+_FALLBACK_TEST_SECRET = (
+    "test-only-signing-key-0123456789-abcdefghijklmnopqrstuvwxyz-ABCDEF"
+)
+
+
+def _load_test_environment() -> None:
+    """
+    Load non-secret test defaults from .env.test.
+
+    Existing non-empty process environment values take precedence.
+    Values are not logged or exposed in exceptions.
+    """
+    if not _TEST_ENV_FILE.is_file():
+        return
+
+    for raw_line in _TEST_ENV_FILE.read_text(
+        encoding="utf-8-sig"
+    ).splitlines():
+        line = raw_line.strip()
+
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+
+        key, separator, value = line.partition("=")
+
+        key = key.strip()
+        value = value.strip()
+
+        if not key or not separator or not value:
+            continue
+
+        if (
+            len(value) >= 2
+            and value[0] == value[-1]
+            and value[0] in {"'", '"'}
+        ):
+            value = value[1:-1]
+
+        current_value = os.environ.get(key)
+
+        if current_value is None or current_value == "":
+            os.environ[key] = value
+
+
+def _ensure_test_secret_key() -> None:
+    """
+    Guarantee a usable SECRET_KEY before any application import.
+
+    get_settings() intentionally does not read .env files, and
+    app.core.security builds a JWTService at import time that rejects a
+    missing or short secret. The fallback below is a fake, test-only value.
+    """
+    existing = os.environ.get("SECRET_KEY", "")
+
+    if len(existing) >= _MIN_TEST_SECRET_LENGTH:
+        return
+
+    jwt_secret = os.environ.get("JWT_SECRET_KEY", "")
+
+    if len(jwt_secret) >= _MIN_TEST_SECRET_LENGTH:
+        os.environ["SECRET_KEY"] = jwt_secret
+        return
+
+    os.environ["SECRET_KEY"] = _FALLBACK_TEST_SECRET
+
+
+_load_test_environment()
+_ensure_test_secret_key()
+
 
 # Ensure tests never accidentally read local developer secrets.
-os.environ.setdefault(
-    "ENVIRONMENT", "test"
-)
-os.environ.setdefault(
-    "APP_ENV", "test"
-)
-os.environ.setdefault(
-    "LOG_LEVEL", "INFO"
-)
-os.environ.setdefault(
-    "DISABLE_EXTERNAL_CALLS", "true"
-)
+os.environ.setdefault("ENVIRONMENT", "test")
+os.environ.setdefault("APP_ENV", "test")
+os.environ.setdefault("LOG_LEVEL", "INFO")
+os.environ.setdefault("DISABLE_EXTERNAL_CALLS", "true")
+
 
 # ---------------------------------------------------------------------------
 # Pytest configuration
 # ---------------------------------------------------------------------------
 
 
-def pytest_configure(
-    config: pytest.Config,
-) -> None:
+def pytest_configure(config: pytest.Config) -> None:
     """Register project-specific test markers."""
     config.addinivalue_line(
         "markers",
@@ -70,11 +147,13 @@ def pytest_configure(
     )
     config.addinivalue_line(
         "markers",
-        "security: Tests focused on authentication, authorization, sanitization, or secret prevention.",
+        "security: Tests focused on authentication, authorization, "
+        "sanitization, or secret prevention.",
     )
     config.addinivalue_line(
         "markers",
-        "workflow: Tests for workflow state, graph routing, nodes, or execution.",
+        "workflow: Tests for workflow state, graph routing, nodes, "
+        "or execution.",
     )
     config.addinivalue_line(
         "markers",
@@ -82,7 +161,8 @@ def pytest_configure(
     )
     config.addinivalue_line(
         "markers",
-        "slow: Tests that are comparatively expensive and can be excluded during fast local runs.",
+        "slow: Tests that are comparatively expensive and can be excluded "
+        "during fast local runs.",
     )
 
 
@@ -92,40 +172,22 @@ def pytest_collection_modifyitems(
 ) -> None:
     """Apply conservative default markers based on test location."""
     for item in items:
-        module_path = str(
-            item.fspath
-        )
+        module_path = Path(str(item.fspath)).as_posix()
 
         if "/tests/unit/" in module_path:
-            item.add_marker(
-                pytest.mark.unit
-            )
+            item.add_marker(pytest.mark.unit)
 
-        if (
-            "/tests/integration/"
-            in module_path
-        ):
-            item.add_marker(
-                pytest.mark.integration
-            )
+        if "/tests/integration/" in module_path:
+            item.add_marker(pytest.mark.integration)
 
         if "/tests/security/" in module_path:
-            item.add_marker(
-                pytest.mark.security
-            )
+            item.add_marker(pytest.mark.security)
 
         if "/tests/graph/" in module_path:
-            item.add_marker(
-                pytest.mark.workflow
-            )
+            item.add_marker(pytest.mark.workflow)
 
-        if (
-            "/tests/mcp_server/"
-            in module_path
-        ):
-            item.add_marker(
-                pytest.mark.mcp
-            )
+        if "/tests/mcp_server/" in module_path:
+            item.add_marker(pytest.mark.mcp)
 
 
 # ---------------------------------------------------------------------------
@@ -148,9 +210,7 @@ async def event_loop() -> AsyncIterator[asyncio.AbstractEventLoop]:
     yield loop
 
     loop.close()
-    asyncio.set_event_loop(
-        asyncio.new_event_loop()
-    )
+    asyncio.set_event_loop(asyncio.new_event_loop())
 
 
 # ---------------------------------------------------------------------------
@@ -184,7 +244,7 @@ def user_id() -> str:
 
 @pytest.fixture
 def brief_id() -> str:
-    """Return a stable brief ID."""
+    """Return a stable workflow brief ID."""
     return f"brief_{uuid4()}"
 
 
@@ -247,9 +307,7 @@ def workflow_state(
     raw_brief_text: str,
 ) -> dict[str, Any]:
     """Return a valid initial workflow state."""
-    from app.graph.state import (
-        create_initial_state,
-    )
+    from app.graph.state import create_initial_state
 
     return create_initial_state(
         execution_id=execution_id,
@@ -269,12 +327,8 @@ def workflow_state_factory(
 ) -> Callable[..., dict[str, Any]]:
     """Return a factory for creating customized workflow states."""
 
-    def _factory(
-        **overrides: Any,
-    ) -> dict[str, Any]:
-        from app.graph.state import (
-            create_initial_state,
-        )
+    def _factory(**overrides: Any) -> dict[str, Any]:
+        from app.graph.state import create_initial_state
 
         state = create_initial_state(
             execution_id=f"wf_{uuid4()}",
@@ -285,10 +339,7 @@ def workflow_state_factory(
             approval_required=True,
         )
 
-        return {
-            **state,
-            **overrides,
-        }
+        return {**state, **overrides}
 
     return _factory
 
@@ -298,12 +349,8 @@ def recoverable_error_state(
     workflow_state: dict[str, Any],
 ) -> dict[str, Any]:
     """Return a workflow state containing a recoverable error."""
-    from app.core.enums import (
-        WorkflowStep,
-    )
-    from app.graph.state import (
-        set_error,
-    )
+    from app.core.enums import WorkflowStep
+    from app.graph.state import set_error
 
     return set_error(
         workflow_state,
@@ -319,12 +366,8 @@ def blocking_error_state(
     workflow_state: dict[str, Any],
 ) -> dict[str, Any]:
     """Return a workflow state containing a non-recoverable error."""
-    from app.core.enums import (
-        WorkflowStep,
-    )
-    from app.graph.state import (
-        set_error,
-    )
+    from app.core.enums import WorkflowStep
+    from app.graph.state import set_error
 
     return set_error(
         workflow_state,
@@ -341,14 +384,9 @@ def blocking_error_state(
 
 
 @pytest.fixture
-def principal(
-    user_id: str,
-    tenant_id: str,
-) -> Any:
+def principal(user_id: str, tenant_id: str) -> Any:
     """Return a fully authorized MCP principal."""
-    from app.mcp_server.auth import (
-        MCPPrincipal,
-    )
+    from mcp_server.auth import MCPPrincipal
 
     return MCPPrincipal(
         user_id=user_id,
@@ -367,51 +405,32 @@ def principal(
 
 
 @pytest.fixture
-def viewer_principal(
-    user_id: str,
-    tenant_id: str,
-) -> Any:
+def viewer_principal(user_id: str, tenant_id: str) -> Any:
     """Return a read-only MCP principal."""
-    from app.mcp_server.auth import (
-        MCPPrincipal,
-    )
+    from mcp_server.auth import MCPPrincipal
 
     return MCPPrincipal(
         user_id=user_id,
         tenant_id=tenant_id,
         role="viewer",
-        scopes=frozenset(
-            {"workflows:read"}
-        ),
+        scopes=frozenset({"workflows:read"}),
     )
 
 
 @pytest.fixture
-def mcp_context(
-    principal: Any,
-) -> Any:
+def mcp_context(principal: Any) -> Any:
     """Return an authenticated MCP request context."""
-    from app.mcp_server.context import (
-        create_request_context,
-    )
+    from mcp_server.context import create_request_context
 
-    return create_request_context(
-        principal=principal,
-    )
+    return create_request_context(principal=principal)
 
 
 @pytest.fixture
-def mcp_context_factory(
-    principal: Any,
-) -> Callable[..., Any]:
+def mcp_context_factory(principal: Any) -> Callable[..., Any]:
     """Return a factory for customized MCP request contexts."""
-    from app.mcp_server.context import (
-        create_request_context,
-    )
+    from mcp_server.context import create_request_context
 
-    def _factory(
-        **overrides: Any,
-    ) -> Any:
+    def _factory(**overrides: Any) -> Any:
         return create_request_context(
             principal=principal,
             **overrides,
@@ -428,9 +447,7 @@ def mcp_context_factory(
 @pytest.fixture
 def in_memory_workflow_repository() -> Any:
     """Return a fresh in-memory workflow repository."""
-    from app.services.workflow_service import (
-        InMemoryWorkflowRepository,
-    )
+    from app.services.workflow_service import InMemoryWorkflowRepository
 
     return InMemoryWorkflowRepository()
 
@@ -447,9 +464,7 @@ def fake_workflow() -> Any:
             return {
                 **state,
                 "current_step": "completed",
-                "extracted_requirements": [
-                    "User can reset password"
-                ],
+                "extracted_requirements": ["User can reset password"],
             }
 
     return FakeWorkflow()
@@ -461,9 +476,7 @@ def workflow_service(
     in_memory_workflow_repository: Any,
 ) -> Any:
     """Return a workflow service backed by deterministic doubles."""
-    from app.services.workflow_service import (
-        WorkflowService,
-    )
+    from app.services.workflow_service import WorkflowService
 
     return WorkflowService(
         workflow=fake_workflow,
@@ -534,9 +547,7 @@ def sensitive_metadata() -> dict[str, Any]:
         "connection_string": "postgresql://user:password@localhost/db",
         "prompt": "secret user prompt",
         "completion": "secret model completion",
-        "messages": [
-            "secret user prompt"
-        ],
+        "messages": ["secret user prompt"],
         "embedding": [0.1, 0.2, 0.3],
         "vector": [0.1, 0.2, 0.3],
         "generated_code": "print('secret')",
@@ -585,37 +596,25 @@ def assert_no_secrets() -> Callable[..., None]:
 
     def _assert_no_secrets(
         value: Any,
-        forbidden_fragments: list[
-            str
-        ]
-        | None = None,
+        forbidden_fragments: list[str] | None = None,
     ) -> None:
-        serialized_value = str(
-            value
-        ).lower()
+        serialized_value = str(value).lower()
 
-        fragments = (
-            forbidden_fragments
-            or [
-                "api_key",
-                "apikey",
-                "password",
-                "secret",
-                "token",
-                "authorization",
-                "postgresql://",
-                "postgres://",
-                "redis://",
-            ]
-        )
+        fragments = forbidden_fragments or [
+            "api_key",
+            "apikey",
+            "password",
+            "secret",
+            "token",
+            "authorization",
+            "postgresql://",
+            "postgres://",
+            "redis://",
+        ]
 
         for fragment in fragments:
-            assert (
-                fragment.lower()
-                not in serialized_value
-            ), (
-                f"Sensitive fragment "
-                f"{fragment!r} leaked into "
+            assert fragment.lower() not in serialized_value, (
+                f"Sensitive fragment {fragment!r} leaked into "
                 f"serialized value."
             )
 
@@ -623,17 +622,11 @@ def assert_no_secrets() -> Callable[..., None]:
 
 
 @pytest.fixture
-def assert_valid_uuid() -> Callable[
-    [str], None
-]:
+def assert_valid_uuid() -> Callable[[str], None]:
     """Return a helper that asserts a value is a UUID string."""
 
-    def _assert_valid_uuid(
-        value: str,
-    ) -> None:
-        assert isinstance(
-            value, str
-        )
+    def _assert_valid_uuid(value: str) -> None:
+        assert isinstance(value, str)
         UUID(value)
 
     return _assert_valid_uuid
@@ -643,18 +636,11 @@ def assert_valid_uuid() -> Callable[
 # Cleanup
 # ---------------------------------------------------------------------------
 
-
 @pytest.fixture(autouse=True)
-def reset_asyncio_policy() -> Iterator[
-    None
-]:
+def reset_asyncio_policy() -> Iterator[None]:
     """Ensure each test starts with a clean asyncio policy."""
-    original_policy = (
-        asyncio.get_event_loop_policy()
-    )
+    original_policy = asyncio.get_event_loop_policy()
 
     yield
 
-    asyncio.set_event_loop_policy(
-        original_policy
-    )
+    asyncio.set_event_loop_policy(original_policy)

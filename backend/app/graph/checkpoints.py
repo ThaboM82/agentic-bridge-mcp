@@ -1,13 +1,12 @@
-"""
-LangGraph checkpoint persistence for workflow execution.
+"""LangGraph checkpoint persistence for workflow execution.
 
 This module provides a narrow factory for workflow checkpointers. It selects
 the configured backend, validates configuration, and returns a LangGraph
 checkpointer without exposing credentials or connection details.
 
 Supported backends:
-- `memory`: In-memory checkpointer for local development and tests.
-- `postgres`: PostgreSQL-backed checkpointer for durable production execution.
+- ``memory``: In-memory checkpointer for local development and tests.
+- ``postgres``: PostgreSQL-backed checkpointer for durable production execution.
 
 Security and operational rules:
 - Never log database URLs, credentials, connection strings, or checkpoint
@@ -23,6 +22,7 @@ from __future__ import annotations
 
 import logging
 from typing import Any, Literal
+from urllib.parse import urlsplit
 
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.checkpoint.memory import InMemorySaver
@@ -33,6 +33,7 @@ from app.core.exceptions import ConfigurationError
 
 logger = logging.getLogger("agentic_bridge.graph.checkpoints")
 
+
 CheckpointBackend = Literal["memory", "postgres"]
 
 SUPPORTED_CHECKPOINT_BACKENDS: tuple[str, ...] = (
@@ -40,7 +41,11 @@ SUPPORTED_CHECKPOINT_BACKENDS: tuple[str, ...] = (
     "postgres",
 )
 
-DEFAULT_CHECKPOINT_BACKEND: CheckpointBackend = "memory"
+POSTGRES_URL_SCHEMES: tuple[str, ...] = (
+    "postgresql",
+    "postgresql+asyncpg",
+    "postgresql+psycopg",
+)
 
 
 def _normalize_backend(
@@ -56,17 +61,20 @@ def _normalize_backend(
         A supported backend identifier.
 
     Raises:
-        ConfigurationError: If the backend is unsupported.
+        ConfigurationError: If the backend is missing, invalid, or unsupported.
     """
-    if not backend or not backend.strip():
-        return DEFAULT_CHECKPOINT_BACKEND
+    if not isinstance(backend, str) or not backend.strip():
+        raise ConfigurationError(
+            "Workflow checkpoint backend must be a non-empty string."
+        )
 
     normalized_backend = backend.strip().lower()
 
     if normalized_backend not in SUPPORTED_CHECKPOINT_BACKENDS:
         raise ConfigurationError(
             f"Unsupported workflow checkpoint backend '{normalized_backend}'. "
-            f"Supported backends: {', '.join(SUPPORTED_CHECKPOINT_BACKENDS)}."
+            f"Supported backends: "
+            f"{', '.join(SUPPORTED_CHECKPOINT_BACKENDS)}."
         )
 
     return normalized_backend  # type: ignore[return-value]
@@ -80,7 +88,7 @@ def _get_configured_backend() -> CheckpointBackend:
         The configured backend identifier.
 
     Raises:
-        ConfigurationError: If configured backend is unsupported.
+        ConfigurationError: If the configured backend is unsupported.
     """
     configured_backend = getattr(
         settings,
@@ -89,6 +97,57 @@ def _get_configured_backend() -> CheckpointBackend:
     )
 
     return _normalize_backend(configured_backend)
+
+
+def _validate_postgres_checkpoint_url(
+    database_url: str,
+) -> str:
+    """
+    Validate a PostgreSQL checkpoint database URL.
+
+    Args:
+        database_url: Raw PostgreSQL database URL.
+
+    Returns:
+        The trimmed PostgreSQL database URL.
+
+    Raises:
+        ConfigurationError: If the URL is empty, malformed, or unsupported.
+    """
+    normalized_url = database_url.strip()
+
+    if not normalized_url:
+        raise ConfigurationError(
+            "PostgreSQL workflow checkpointing requires "
+            "WORKFLOW_CHECKPOINT_DATABASE_URL."
+        )
+
+    try:
+        parsed_url = urlsplit(normalized_url)
+    except ValueError as exc:
+        raise ConfigurationError(
+            "WORKFLOW_CHECKPOINT_DATABASE_URL is malformed."
+        ) from exc
+
+    scheme = parsed_url.scheme.strip().lower()
+
+    if scheme not in POSTGRES_URL_SCHEMES:
+        raise ConfigurationError(
+            "WORKFLOW_CHECKPOINT_DATABASE_URL must use a supported "
+            "PostgreSQL URL."
+        )
+
+    if not parsed_url.netloc:
+        raise ConfigurationError(
+            "WORKFLOW_CHECKPOINT_DATABASE_URL must include a database host."
+        )
+
+    if not parsed_url.path or parsed_url.path == "/":
+        raise ConfigurationError(
+            "WORKFLOW_CHECKPOINT_DATABASE_URL must include a database name."
+        )
+
+    return normalized_url
 
 
 def _get_postgres_connection_kwargs() -> dict[str, Any]:
@@ -100,7 +159,8 @@ def _get_postgres_connection_kwargs() -> dict[str, Any]:
         excluded from logs.
 
     Raises:
-        ConfigurationError: If PostgreSQL checkpoint configuration is missing.
+        ConfigurationError: If PostgreSQL checkpoint configuration is missing
+            or invalid.
     """
     database_url = getattr(
         settings,
@@ -108,15 +168,35 @@ def _get_postgres_connection_kwargs() -> dict[str, Any]:
         None,
     )
 
-    if not database_url or not str(database_url).strip():
+    if database_url is None or not isinstance(database_url, str):
         raise ConfigurationError(
             "PostgreSQL workflow checkpointing requires "
             "WORKFLOW_CHECKPOINT_DATABASE_URL."
         )
 
+    validated_url = _validate_postgres_checkpoint_url(database_url)
+
     return {
-        "dsn": str(database_url).strip(),
+        "dsn": validated_url,
     }
+
+
+def _log_checkpointer_created(
+    *,
+    backend: CheckpointBackend,
+) -> None:
+    """
+    Emit a non-sensitive checkpointer creation event.
+
+    Args:
+        backend: The selected checkpoint backend.
+    """
+    logger.info(
+        "workflow_checkpointer_created",
+        extra={
+            "backend": backend,
+        },
+    )
 
 
 def create_checkpointer(
@@ -127,25 +207,20 @@ def create_checkpointer(
     Create a LangGraph checkpointer for workflow execution.
 
     Args:
-        backend: Optional explicit backend override. When omitted, the backend
-            is read from application settings.
+        backend: Required explicit backend name. Supported values are
+            ``memory`` and ``postgres``.
 
     Returns:
         A configured LangGraph checkpointer.
 
     Raises:
-        ConfigurationError: If the requested backend is unsupported or its
+        ConfigurationError: If the backend is missing, unsupported, or its
             configuration is incomplete.
     """
-    selected_backend = _normalize_backend(
-        backend or _get_configured_backend()
-    )
+    selected_backend = _normalize_backend(backend)
 
     if selected_backend == "memory":
-        logger.info(
-            "workflow_checkpointer_created",
-            backend="memory",
-        )
+        _log_checkpointer_created(backend="memory")
 
         return InMemorySaver()
 
@@ -162,10 +237,7 @@ def create_checkpointer(
 
         connection_kwargs = _get_postgres_connection_kwargs()
 
-        logger.info(
-            "workflow_checkpointer_created",
-            backend="postgres",
-        )
+        _log_checkpointer_created(backend="postgres")
 
         return AsyncPostgresSaver.from_conn_string(
             connection_kwargs["dsn"]
@@ -183,10 +255,15 @@ def create_memory_checkpointer() -> InMemorySaver:
     Use this only for local development, unit tests, or ephemeral execution.
     In-memory checkpoints are lost on process restart and are not shared across
     workers.
+
+    Returns:
+        An in-memory LangGraph checkpointer.
     """
     logger.info(
         "workflow_memory_checkpointer_created",
-        backend="memory",
+        extra={
+            "backend": "memory",
+        },
     )
 
     return InMemorySaver()
@@ -200,8 +277,8 @@ def create_postgres_checkpointer() -> Any:
         An async PostgreSQL checkpointer.
 
     Raises:
-        ConfigurationError: If PostgreSQL checkpoint configuration is missing
-            or the required package is not installed.
+        ConfigurationError: If PostgreSQL checkpoint configuration is missing,
+            invalid, or the required package is not installed.
     """
     return create_checkpointer(backend="postgres")
 
@@ -214,14 +291,12 @@ def get_checkpoint_backend_name(
     Return the checkpoint backend name for logging and health checks.
 
     Args:
-        backend: Optional explicit backend override.
+        backend: Required explicit backend name.
 
     Returns:
         A supported backend name.
 
     Raises:
-        ConfigurationError: If the backend is unsupported.
+        ConfigurationError: If the backend is missing, invalid, or unsupported.
     """
-    return _normalize_backend(
-        backend or _get_configured_backend()
-    )
+    return _normalize_backend(backend)

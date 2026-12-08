@@ -14,13 +14,13 @@ from uuid import uuid4
 import pytest
 
 from app.core.exceptions import AuthorizationError
-from app.mcp_server.schemas import (
+from mcp_server.schemas import (
     CMSContentCreateRequest,
     CMSContentListRequest,
     CMSContentSearchRequest,
     CMSPublishRequest,
 )
-from app.mcp_server.tools.cms_tools import (
+from mcp_server.tools.cms_tools import (
     _validate_content_type,
 )
 
