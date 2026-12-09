@@ -1,0 +1,3 @@
+{"id":"bakery-1","input":"Landing page for a bakery","sources":["The bakery opens daily at seven and sells sourdough bread."],"expected_contains":["bakery","sourdough"],"sample_output":"The bakery opens daily and sells sourdough bread."}
+{"id":"saas-1","input":"Pricing page for a SaaS tool","sources":["The starter plan costs nineteen dollars monthly and includes five seats."],"expected_contains":["starter plan","five seats"],"sample_output":"The starter plan costs nineteen dollars monthly and includes five seats."}
+{"id":"clinic-1","input":"Appointments page for a clinic","sources":["The clinic accepts appointments Monday through Friday."],"expected_contains":["Monday","Friday"],"sample_output":"The clinic accepts appointments Monday through Friday."}
