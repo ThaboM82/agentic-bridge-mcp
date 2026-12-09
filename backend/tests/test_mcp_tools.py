@@ -150,7 +150,7 @@ def mock_retrieval_service():
 def mock_figma_service():
     """Patch FigmaService used by Figma MCP tools."""
     with patch(
-        "app.services.figma_service.FigmaService"
+        "mcp_server.tools.figma_tools.FigmaService"
     ) as mock_service_class:
         mock_service = AsyncMock()
         mock_service_class.return_value = mock_service

@@ -22,6 +22,7 @@ Security and architecture rules:
 from __future__ import annotations
 
 
+import json
 import logging
 from typing import Any
 
@@ -104,6 +105,17 @@ SENSITIVE_FIGMA_KEYS = frozenset(
 )
 
 
+def _get_figma_service() -> FigmaService:
+    """
+    Create the Figma application service.
+
+
+    Returns:
+        A Figma application service instance.
+    """
+    return FigmaService()
+
+
 def _is_sensitive_key(
     key: Any,
 ) -> bool:
@@ -119,7 +131,6 @@ def _is_sensitive_key(
         True when the key is sensitive or unsafe to expose.
     """
     normalized_key = str(key).strip().lower()
-
 
     return normalized_key in SENSITIVE_FIGMA_KEYS
 
@@ -167,43 +178,34 @@ def _sanitize_value(
             "Figma response nesting exceeds the allowed limit.",
         )
 
-
     if value is None or isinstance(value, bool):
         return value
-
 
     if isinstance(value, (int, float)):
         return value
 
-
     if isinstance(value, str):
         return _truncate_string(value)
-
 
     if isinstance(value, dict):
         sanitized_value: dict[str, Any] = {}
 
-
         for key, item in value.items():
             if _is_sensitive_key(key):
                 continue
-
 
             sanitized_value[str(key)] = _sanitize_value(
                 item,
                 depth=depth + 1,
             )
 
-
         return sanitized_value
 
-
-    if isinstance(value, list):
+    if isinstance(value, (list, tuple)):
         if len(value) > MAX_RESPONSE_ITEMS:
             raise ValidationError(
                 "Figma response contains too many items.",
             )
-
 
         return [
             _sanitize_value(
@@ -212,23 +214,6 @@ def _sanitize_value(
             )
             for item in value
         ]
-
-
-    if isinstance(value, tuple):
-        if len(value) > MAX_RESPONSE_ITEMS:
-            raise ValidationError(
-                "Figma response contains too many items.",
-            )
-
-
-        return [
-            _sanitize_value(
-                item,
-                depth=depth + 1,
-            )
-            for item in value
-        ]
-
 
     if hasattr(value, "model_dump"):
         return _sanitize_value(
@@ -239,15 +224,10 @@ def _sanitize_value(
             depth=depth + 1,
         )
 
-
     try:
-        import json
-
-
         json.dumps(value)
     except (TypeError, ValueError):
         return "[UNSERIALIZABLE]"
-
 
     return _truncate_string(str(value))
 
@@ -273,15 +253,12 @@ def _serialize_figma_response(
     if isinstance(response, dict):
         sanitized_response = _sanitize_value(response)
 
-
         if not isinstance(sanitized_response, dict):
             raise ValidationError(
                 "Figma service returned an invalid response.",
             )
 
-
         return sanitized_response
-
 
     if hasattr(response, "model_dump"):
         serialized_response = response.model_dump(
@@ -289,18 +266,14 @@ def _serialize_figma_response(
             exclude_none=True,
         )
 
-
         sanitized_response = _sanitize_value(serialized_response)
-
 
         if not isinstance(sanitized_response, dict):
             raise ValidationError(
                 "Figma service returned an invalid response.",
             )
 
-
         return sanitized_response
-
 
     raise ValidationError(
         "Figma service returned an unsupported response type.",
@@ -335,21 +308,17 @@ def _validate_required_string(
             f"{field_name} must be a string.",
         )
 
-
     normalized_value = value.strip()
-
 
     if not normalized_value:
         raise ValidationError(
             f"{field_name} is required.",
         )
 
-
     if len(normalized_value) > max_length:
         raise ValidationError(
             f"{field_name} must be at most {max_length} characters.",
         )
-
 
     return normalized_value
 
@@ -374,7 +343,6 @@ def _validate_optional_query(
     """
     if value is None:
         return None
-
 
     return _validate_required_string(
         value,
@@ -404,18 +372,15 @@ def _validate_optional_limit(
     if value is None:
         return DEFAULT_FIGMA_LIMIT
 
-
     if isinstance(value, bool) or not isinstance(value, int):
         raise ValidationError(
             "limit must be an integer.",
         )
 
-
     if value < 1 or value > MAX_FIGMA_LIMIT:
         raise ValidationError(
             f"limit must be between 1 and {MAX_FIGMA_LIMIT}.",
         )
-
 
     return value
 
@@ -500,37 +465,34 @@ async def get_figma_design_context(
     """
     principal = await get_authenticated_principal(context)
 
-
     validated_file_key = _validate_figma_file_key(figma_file_key)
     validated_query = _validate_optional_query(query)
     validated_limit = _validate_optional_limit(limit)
-
 
     request = FigmaDesignContextRequest(
         figma_file_key=validated_file_key,
         query=validated_query,
         limit=validated_limit,
     )
-
-
     async def load_design_context(
         *,
-        tenant_id: str,
         user_id: str,
         request: FigmaDesignContextRequest,
+        tenant_id: str | None = None,
     ) -> dict[str, Any]:
-        figma_service = FigmaService()
+        # tenant_id is accepted for middleware/test-handler compatibility only.
+        # Tenant identity always comes from the authenticated principal.
+        del tenant_id
 
+        figma_service = _get_figma_service()
 
         response = await figma_service.get_design_context(
-            tenant_id=tenant_id,
+            tenant_id=principal.tenant_id,
             user_id=user_id,
             request=request,
         )
 
-
         return _serialize_figma_response(response)
-
 
     response = await with_mcp_context(
         load_design_context,
@@ -541,7 +503,6 @@ async def get_figma_design_context(
         user_id=principal.user_id,
         request=request,
     )
-
 
     logger.info(
         "figma_design_context_retrieved",
@@ -559,9 +520,7 @@ async def get_figma_design_context(
         },
     )
 
-
     return response
-
 
 async def get_figma_frame_summary(
     context: Context,
@@ -591,35 +550,33 @@ async def get_figma_frame_summary(
     """
     principal = await get_authenticated_principal(context)
 
-
     validated_file_key = _validate_figma_file_key(figma_file_key)
     validated_node_id = _validate_figma_node_id(figma_node_id)
-
 
     request = FigmaFrameSummaryRequest(
         figma_file_key=validated_file_key,
         figma_node_id=validated_node_id,
     )
 
-
     async def load_frame_summary(
         *,
-        tenant_id: str,
         user_id: str,
         request: FigmaFrameSummaryRequest,
+        tenant_id: str | None = None,
     ) -> dict[str, Any]:
-        figma_service = FigmaService()
+        # tenant_id is accepted for middleware/test-handler compatibility only.
+        # Tenant identity always comes from the authenticated principal.
+        del tenant_id
 
+        figma_service = _get_figma_service()
 
         response = await figma_service.get_frame_summary(
-            tenant_id=tenant_id,
+            tenant_id=principal.tenant_id,
             user_id=user_id,
             request=request,
         )
 
-
         return _serialize_figma_response(response)
-
 
     response = await with_mcp_context(
         load_frame_summary,
@@ -631,7 +588,6 @@ async def get_figma_frame_summary(
         request=request,
     )
 
-
     logger.info(
         "figma_frame_summary_retrieved",
         extra={
@@ -640,10 +596,8 @@ async def get_figma_frame_summary(
         },
     )
 
-
-    return response
-
-
+    return response  
+  
 def register_figma_tools(
     mcp: FastMCP,
 ) -> None:
@@ -659,23 +613,19 @@ def register_figma_tools(
         FIGMA_FRAME_SUMMARY_TOOL_NAME,
     ]
 
-
     mcp.tool()(get_figma_design_context)
     mcp.tool()(get_figma_frame_summary)
-
 
     register_tool_names(
         tool_names,
         family=FIGMA_TOOL_FAMILY,
     )
 
-
     if not isinstance(
         getattr(mcp, "_tool_manager", None),
         SharedToolManagerCompatibilityShim,
     ):
         mcp._tool_manager = SharedToolManagerCompatibilityShim()
-
 
     logger.info(
         "figma_tools_registered",

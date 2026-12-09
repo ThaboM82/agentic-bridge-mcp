@@ -247,7 +247,11 @@ def _build_ready_for_approval_update(
     artifact_ids: list[str],
     generated_file_count: int,
 ) -> dict[str, Any]:
-    """Prepare artifacts for authorized human review without publishing."""
+    """Prepare artifacts for authorized human review without publishing.
+
+    ``validation_issues`` is intentionally omitted: it is only returned when
+    validation actually finds issues.
+    """
     return {
         "execution_id": state.get("execution_id"),
         "brief_id": state.get("brief_id"),
@@ -260,7 +264,6 @@ def _build_ready_for_approval_update(
         "approval_required": True,
         "artifacts": artifacts,
         "published_artifact_ids": [],
-        "validation_issues": [],
         "current_error": None,
         "error_step": None,
         "error_code": None,
@@ -347,10 +350,11 @@ def _build_unexpected_failure_update(
 def _is_explicitly_approved(
     state: AgenticState,
 ) -> bool:
-    """Return whether the workflow is approved for publication."""
-    if state.get("approval_required") is False:
-        return True
+    """Return whether a human has explicitly approved publication.
 
+    The ``approval_required`` flag alone never authorizes publication; both
+    the approval status and the review status must record an approval.
+    """
     return (
         state.get("approval_status") == ApprovalStatus.APPROVED
         and state.get("review_status") == "approved"

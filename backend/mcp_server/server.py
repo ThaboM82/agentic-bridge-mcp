@@ -88,7 +88,7 @@ logger = logging.getLogger("agentic_bridge.mcp_server")
 
 
 MCP_SERVER_NAME: Final[str] = "AgenticBridge"
-MCP_SERVER_VERSION: Final[str] = "1.1.0"
+MCP_SERVER_VERSION: Final[str] = "1.2.0"
 
 
 SUPPORTED_TRANSPORTS: Final[frozenset[str]] = frozenset(
@@ -116,7 +116,7 @@ AVAILABLE_TOOL_FAMILIES: Final[tuple[str, ...]] = (
 
 SECURITY_BOUNDARIES: Final[tuple[str, ...]] = (
     "tenant_isolation",
-    "scope_authorization",
+    "scope_enforcement",
     "rate_limiting",
     "request_correlation",
     "audit_logging",
@@ -199,7 +199,6 @@ def _is_sensitive_key(key: str) -> bool:
     """Return whether a metadata key should be redacted."""
     normalized_key = str(key).strip().lower()
 
-
     return normalized_key in _SENSITIVE_METADATA_KEYS
 
 
@@ -215,15 +214,12 @@ def _require_string(
             f"{field_name} must be a string."
         )
 
-
     normalized_value = value.strip()
-
 
     if not normalized_value:
         raise ValidationError(
             f"{field_name} must be a non-empty string."
         )
-
 
     if (
         not isinstance(max_length, int)
@@ -234,12 +230,10 @@ def _require_string(
             f"{field_name} max_length must be a positive integer."
         )
 
-
     if len(normalized_value) > max_length:
         raise ValidationError(
             f"{field_name} must be at most {max_length} characters."
         )
-
 
     return normalized_value
 
@@ -253,21 +247,17 @@ def _require_uuid(
     if isinstance(value, UUID):
         return value
 
-
     if not isinstance(value, str):
         raise ValidationError(
             f"{field_name} must be a UUID."
         )
 
-
     normalized_value = value.strip()
-
 
     if not normalized_value:
         raise ValidationError(
             f"{field_name} must be a non-empty UUID."
         )
-
 
     try:
         return UUID(normalized_value)
@@ -287,12 +277,10 @@ def _validate_uuid_list(
     if value is None:
         return []
 
-
     if not isinstance(value, list):
         raise ValidationError(
             f"{field_name} must be a list."
         )
-
 
     if (
         not isinstance(max_items, int)
@@ -303,16 +291,13 @@ def _validate_uuid_list(
             f"{field_name} max_items must be a positive integer."
         )
 
-
     if len(value) > max_items:
         raise ValidationError(
             f"{field_name} must contain at most {max_items} items."
         )
 
-
     normalized_ids: list[UUID] = []
     seen_ids: set[UUID] = set()
-
 
     for item in value:
         if isinstance(item, UUID):
@@ -320,12 +305,10 @@ def _validate_uuid_list(
         elif isinstance(item, str):
             normalized_item = item.strip()
 
-
             if not normalized_item:
                 raise ValidationError(
                     f"{field_name} contains an empty UUID."
                 )
-
 
             try:
                 workflow_id = UUID(normalized_item)
@@ -338,11 +321,9 @@ def _validate_uuid_list(
                 f"{field_name} contains an invalid UUID."
             )
 
-
         if workflow_id not in seen_ids:
             seen_ids.add(workflow_id)
             normalized_ids.append(workflow_id)
-
 
     return normalized_ids
 
@@ -354,23 +335,18 @@ def _sanitize_metadata(
     if not isinstance(value, dict):
         return {}
 
-
     sanitized_value: dict[str, Any] = {}
-
 
     for key, item in value.items():
         normalized_key = str(key)
-
 
         if _is_sensitive_key(normalized_key):
             sanitized_value[normalized_key] = "[REDACTED]"
             continue
 
-
         if isinstance(item, dict):
             sanitized_value[normalized_key] = _sanitize_metadata(item)
             continue
-
 
         if isinstance(item, list):
             sanitized_value[normalized_key] = [
@@ -379,16 +355,13 @@ def _sanitize_metadata(
             ]
             continue
 
-
         if isinstance(item, str):
             sanitized_value[normalized_key] = item[
                 :_METADATA_STRING_MAX_LENGTH
             ]
             continue
 
-
         sanitized_value[normalized_key] = _sanitize_tool_result(item)
-
 
     return sanitized_value
 
@@ -400,42 +373,32 @@ def _sanitize_tool_result(
     if value is None:
         return None
 
-
     if isinstance(value, bool):
         return value
-
 
     if isinstance(value, (int, float)):
         return value
 
-
     if isinstance(value, str):
         return value[:_TOOL_RESULT_STRING_MAX_LENGTH]
-
 
     if isinstance(value, dict):
         sanitized_value: dict[str, Any] = {}
 
-
         for key, item in value.items():
             normalized_key = str(key)
-
 
             if normalized_key == "generated_code_files":
                 sanitized_value[normalized_key] = "[UNSERIALIZABLE]"
                 continue
 
-
             if _is_sensitive_key(normalized_key):
                 sanitized_value[normalized_key] = "[REDACTED]"
                 continue
 
-
             sanitized_value[normalized_key] = _sanitize_tool_result(item)
 
-
         return sanitized_value
-
 
     if isinstance(value, list):
         return [
@@ -443,12 +406,10 @@ def _sanitize_tool_result(
             for item in value
         ]
 
-
     try:
         json.dumps(value)
     except (TypeError, ValueError):
         return "[UNSERIALIZABLE]"
-
 
     return str(value)[:_TOOL_RESULT_STRING_MAX_LENGTH]
 
@@ -459,21 +420,17 @@ async def get_authenticated_principal(
     """Resolve and validate the authenticated MCP request principal."""
     request_context = getattr(context, "request_context", None)
 
-
     if request_context is None:
         raise AuthenticationError(
             "MCP request context is required."
         )
 
-
     principal = getattr(request_context, "principal", None)
-
 
     if principal is None:
         raise AuthenticationError(
             "MCP authentication is required."
         )
-
 
     if not hasattr(principal, "user_id") or not hasattr(
         principal,
@@ -483,18 +440,15 @@ async def get_authenticated_principal(
             "Invalid MCP principal."
         )
 
-
     if not str(getattr(principal, "tenant_id", "")).strip():
         raise AuthorizationError(
             "MCP principal tenant is required."
         )
 
-
     if not str(getattr(principal, "user_id", "")).strip():
         raise AuthorizationError(
             "MCP principal user is required."
         )
-
 
     return principal
 
@@ -503,7 +457,6 @@ def mcp_tool_error_boundary(
     func,
 ):
     """Wrap an MCP tool with validation preservation and result sanitization."""
-
 
     @functools.wraps(func)
     async def wrapper(
@@ -519,9 +472,7 @@ def mcp_tool_error_boundary(
                 "MCP tool execution failed."
             ) from exc
 
-
         return _sanitize_tool_result(result)
-
 
     return wrapper
 
@@ -619,122 +570,130 @@ async def list_server_capabilities(
 
     Returns:
         A bounded capability catalog describing available tool families and
-        their intended use.
+        their intended use. Each entry includes its ``family`` name.
     """
+    capability_catalog: dict[str, dict[str, Any]] = {
+        "workflow": {
+            "description": (
+                "Start, inspect, and manage generation workflow "
+                "executions."
+            ),
+            "mutation_supported": True,
+            "tools": [
+                "start_generation_workflow",
+                "get_workflow_status",
+                "list_workflow_executions",
+                "cancel_workflow",
+            ],
+        },
+        "documents": {
+            "description": (
+                "Inspect tenant-scoped document metadata and citations."
+            ),
+            "mutation_supported": False,
+            "tools": [
+                "list_documents",
+                "get_document_summary",
+                "get_document_citations",
+                "request_document_ingestion",
+            ],
+        },
+        "retrieval": {
+            "description": (
+                "Search workflow-safe design and domain knowledge."
+            ),
+            "mutation_supported": False,
+            "tools": [
+                "retrieve_workflow_context",
+                "search_design_knowledge",
+                "search_domain_knowledge",
+            ],
+        },
+        "review": {
+            "description": (
+                "Resolve human-review interrupts through approval, "
+                "rejection, or change requests."
+            ),
+            "mutation_supported": True,
+            "tools": [
+                "approve_workflow",
+                "reject_workflow",
+                "request_workflow_changes",
+            ],
+        },
+        "cms": {
+            "description": (
+                "Search CMS content and manage reviewed CMS drafts."
+            ),
+            "mutation_supported": True,
+            "tools": [
+                "list_cms_content",
+                "get_cms_content",
+                "search_cms_content",
+                "create_cms_draft",
+                "update_cms_draft",
+                "request_cms_publication",
+            ],
+        },
+        "figma": {
+            "description": (
+                "Retrieve workflow-safe Figma design context and frame "
+                "summaries."
+            ),
+            "mutation_supported": False,
+            "tools": [
+                "get_figma_design_context",
+                "get_figma_frame_summary",
+            ],
+        },
+        "wordpress": {
+            "description": (
+                "Search WordPress content and manage reviewed WordPress "
+                "drafts."
+            ),
+            "mutation_supported": True,
+            "tools": [
+                "search_wordpress_content",
+                "create_wordpress_draft",
+                "update_wordpress_draft",
+                "request_wordpress_publication",
+            ],
+        },
+        "google_workspace": {
+            "description": (
+                "Search Google Drive metadata and retrieve Google "
+                "Calendar events."
+            ),
+            "mutation_supported": False,
+            "tools": [
+                "search_google_drive_files",
+                "get_google_drive_file_metadata",
+                "list_google_calendar_events",
+            ],
+        },
+        "slack": {
+            "description": (
+                "List Slack channels and search tenant-scoped Slack "
+                "messages."
+            ),
+            "mutation_supported": False,
+            "tools": [
+                "list_slack_channels",
+                "search_slack_messages",
+            ],
+        },
+    }
+
     return {
         "server_name": MCP_SERVER_NAME,
         "server_version": MCP_SERVER_VERSION,
-        "capabilities": {
-            "workflow": {
-                "description": (
-                    "Start, inspect, and manage generation workflow "
-                    "executions."
-                ),
-                "mutation_supported": True,
-                "tools": [
-                    "start_generation_workflow",
-                    "get_workflow_status",
-                    "list_workflow_executions",
-                    "cancel_workflow",
-                ],
-            },
-            "documents": {
-                "description": (
-                    "Inspect tenant-scoped document metadata and citations."
-                ),
-                "mutation_supported": False,
-                "tools": [
-                    "list_documents",
-                    "get_document_summary",
-                    "get_document_citations",
-                    "request_document_ingestion",
-                ],
-            },
-            "retrieval": {
-                "description": (
-                    "Search workflow-safe design and domain knowledge."
-                ),
-                "mutation_supported": False,
-                "tools": [
-                    "retrieve_workflow_context",
-                    "search_design_knowledge",
-                    "search_domain_knowledge",
-                ],
-            },
-            "review": {
-                "description": (
-                    "Resolve human-review interrupts through approval, "
-                    "rejection, or change requests."
-                ),
-                "mutation_supported": True,
-                "tools": [
-                    "approve_workflow",
-                    "reject_workflow",
-                    "request_workflow_changes",
-                ],
-            },
-            "cms": {
-                "description": (
-                    "Search CMS content and manage reviewed CMS drafts."
-                ),
-                "mutation_supported": True,
-                "tools": [
-                    "list_cms_content",
-                    "get_cms_content",
-                    "search_cms_content",
-                    "create_cms_draft",
-                    "update_cms_draft",
-                    "request_cms_publication",
-                ],
-            },
-            "figma": {
-                "description": (
-                    "Retrieve workflow-safe Figma design context and frame "
-                    "summaries."
-                ),
-                "mutation_supported": False,
-                "tools": [
-                    "get_figma_design_context",
-                    "get_figma_frame_summary",
-                ],
-            },
-            "wordpress": {
-                "description": (
-                    "Search WordPress content and manage reviewed WordPress "
-                    "drafts."
-                ),
-                "mutation_supported": True,
-                "tools": [
-                    "search_wordpress_content",
-                    "create_wordpress_draft",
-                    "update_wordpress_draft",
-                    "request_wordpress_publication",
-                ],
-            },
-            "google_workspace": {
-                "description": (
-                    "Search Google Drive metadata and retrieve Google "
-                    "Calendar events."
-                ),
-                "mutation_supported": False,
-                "tools": [
-                    "search_google_drive_files",
-                    "get_google_drive_file_metadata",
-                    "list_google_calendar_events",
-                ],
-            },
-            "slack": {
-                "description": (
-                    "List Slack channels and search tenant-scoped Slack "
-                    "messages."
-                ),
-                "mutation_supported": False,
-                "tools": [
-                    "list_slack_channels",
-                    "search_slack_messages",
-                ],
-            },
-        },
+        "capabilities": [
+            {
+                "family": family,
+                **details,
+            }
+            for family, details in capability_catalog.items()
+        ],
     }
 
 
@@ -754,10 +713,8 @@ def register_all_tools() -> None:
     """
     global _tools_registered
 
-
     if _tools_registered:
         return
-
 
     register_workflow_tools(mcp)
     register_document_tools(mcp)
@@ -769,7 +726,6 @@ def register_all_tools() -> None:
     register_google_workspace_tools(mcp)
     register_slack_tools(mcp)
 
-
     register_tool_names(
         [
             "get_server_info",
@@ -779,12 +735,9 @@ def register_all_tools() -> None:
         family="metadata",
     )
 
-
     mcp._tool_manager = SharedToolManagerCompatibilityShim()
 
-
     _tools_registered = True
-
 
     logger.info(
         "mcp_tools_registered",
@@ -838,9 +791,7 @@ async def run_mcp_server(
             "Use 'stdio', 'sse', or 'streamable-http'."
         )
 
-
     normalized_transport = transport.strip().lower()
-
 
     if normalized_transport not in SUPPORTED_TRANSPORTS:
         raise ValueError(
@@ -848,9 +799,7 @@ async def run_mcp_server(
             "Use 'stdio', 'sse', or 'streamable-http'."
         )
 
-
     register_all_tools()
-
 
     logger.info(
         "mcp_server_starting",
@@ -864,7 +813,6 @@ async def run_mcp_server(
             "tool_families": AVAILABLE_TOOL_FAMILIES,
         },
     )
-
 
     if normalized_transport == "stdio":
         await mcp.run_async()
@@ -881,6 +829,5 @@ register_all_tools()
 
 if __name__ == "__main__":
     import asyncio
-
 
     asyncio.run(run_mcp_server())

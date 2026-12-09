@@ -1,4 +1,5 @@
-﻿"""Comprehensive tests for the requirements-extraction workflow node.
+﻿"""
+Comprehensive tests for the requirements-extraction workflow node.
 
 
 These tests cover brief-text construction, requirement normalization, output
@@ -11,7 +12,7 @@ security boundaries.
 from __future__ import annotations
 
 
-import asyncio
+import sys
 from unittest.mock import AsyncMock, patch
 
 
@@ -49,9 +50,7 @@ def state() -> dict:
     return create_initial_state(
         execution_id="wf_123",
         brief_id="brief_456",
-        raw_brief_text=(
-            "Build an internal analytics dashboard."
-        ),
+        raw_brief_text="Build an internal analytics dashboard.",
         tenant_id="tenant_789",
         user_id="user_001",
     )
@@ -66,9 +65,7 @@ def state_with_documents(state: dict) -> dict:
             "doc_1",
             "doc_2",
         ],
-        "normalized_brief_text": (
-            "Build an internal analytics dashboard."
-        ),
+        "normalized_brief_text": "Build an internal analytics dashboard.",
     }
 
 
@@ -81,8 +78,32 @@ def mock_llm_service():
         mock_service = AsyncMock()
         mock_service_class.return_value = mock_service
 
-
         yield mock_service
+
+
+def _successful_output(**overrides) -> RequirementsExtractionOutputSchema:
+    values = {
+        "requirements": ["Build a dashboard"],
+        "confidence": 0.9,
+    }
+    values.update(overrides)
+
+    return RequirementsExtractionOutputSchema(**values)
+
+
+# ---------------------------------------------------------------------------
+# Initial state validation
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("blank_brief", ["", "   ", "\n\t", None])
+def test_create_initial_state_rejects_blank_brief(blank_brief):
+    with pytest.raises(WorkflowStateError):
+        create_initial_state(
+            execution_id="wf_123",
+            brief_id="brief_456",
+            raw_brief_text=blank_brief,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -91,36 +112,20 @@ def mock_llm_service():
 
 
 def test_build_brief_text():
-    assert (
-        _build_brief_text(
-            "  Build   an app.  "
-        )
-        == "Build   an app."
-    )
+    assert _build_brief_text("  Build   an app.  ") == "Build   an app."
 
 
 def test_build_brief_text_preserves_internal_formatting():
-    assert (
-        _build_brief_text(
-            "Build\na\ndashboard."
-        )
-        == "Build\na\ndashboard."
-    )
+    assert _build_brief_text("Build\na\ndashboard.") == "Build\na\ndashboard."
 
 
 def test_build_brief_text_trims_outer_whitespace():
-    assert (
-        _build_brief_text(
-            "  Build a dashboard.  "
-        )
-        == "Build a dashboard."
-    )
+    assert _build_brief_text("  Build a dashboard.  ") == "Build a dashboard."
 
 
 def test_empty_brief_is_rejected():
     with pytest.raises(WorkflowStateError):
         _build_brief_text("   ")
-
 
     with pytest.raises(WorkflowStateError):
         _build_brief_text(None)
@@ -135,18 +140,13 @@ def test_non_string_brief_is_rejected():
     with pytest.raises(WorkflowStateError):
         _build_brief_text(123)
 
-
     with pytest.raises(WorkflowStateError):
-        _build_brief_text(
-            ["Build a dashboard"]
-        )
+        _build_brief_text(["Build a dashboard"])
 
 
 def test_oversized_brief_is_rejected():
     with pytest.raises(WorkflowStateError):
-        _build_brief_text(
-            "x" * 2_000_000
-        )
+        _build_brief_text("x" * 2_000_000)
 
 
 # ---------------------------------------------------------------------------
@@ -155,59 +155,27 @@ def test_oversized_brief_is_rejected():
 
 
 def test_normalize_requirement():
-    assert (
-        _normalize_requirement(
-            "  Create a dashboard.  "
-        )
-        == "Create a dashboard."
-    )
-
-
-    assert (
-        _normalize_requirement("   ")
-        is None
-    )
-
-
-    assert (
-        _normalize_requirement(123)
-        is None
-    )
+    assert _normalize_requirement("  Create a dashboard.  ") == "Create a dashboard."
+    assert _normalize_requirement("   ") is None
+    assert _normalize_requirement(123) is None
 
 
 def test_normalize_requirement_handles_none():
-    assert (
-        _normalize_requirement(None)
-        is None
-    )
+    assert _normalize_requirement(None) is None
 
 
 def test_normalize_requirement_handles_empty_string():
-    assert (
-        _normalize_requirement("")
-        is None
-    )
+    assert _normalize_requirement("") is None
 
 
 def test_normalize_requirement_preserves_sentence():
-    requirement = (
-        "Users must authenticate before viewing metrics."
-    )
+    requirement = "Users must authenticate before viewing metrics."
 
-
-    assert (
-        _normalize_requirement(requirement)
-        == requirement
-    )
+    assert _normalize_requirement(requirement) == requirement
 
 
 def test_normalize_requirement_trims_whitespace():
-    assert (
-        _normalize_requirement(
-            "  Show key metrics.  "
-        )
-        == "Show key metrics."
-    )
+    assert _normalize_requirement("  Show key metrics.  ") == "Show key metrics."
 
 
 # ---------------------------------------------------------------------------
@@ -222,15 +190,10 @@ def test_requirements_schema_normalizes_values():
             "",
             "Show key metrics",
         ],
-        assumptions=[
-            "Use responsive layout."
-        ],
-        missing_information=[
-            "Define key metrics."
-        ],
+        assumptions=["Use responsive layout."],
+        missing_information=["Define key metrics."],
         confidence=0.8,
     )
-
 
     assert output.requirements == [
         "Create a dashboard",
@@ -245,37 +208,25 @@ def test_requirements_schema_supports_full_output():
             "Build a dashboard",
             "Show key metrics",
         ],
-        assumptions=[
-            "Use responsive layout."
-        ],
-        missing_information=[
-            "Define key metrics."
-        ],
+        assumptions=["Use responsive layout."],
+        missing_information=["Define key metrics."],
         confidence=0.85,
     )
-
 
     assert output.requirements == [
         "Build a dashboard",
         "Show key metrics",
     ]
-    assert output.assumptions == [
-        "Use responsive layout."
-    ]
-    assert output.missing_information == [
-        "Define key metrics."
-    ]
+    assert output.assumptions == ["Use responsive layout."]
+    assert output.missing_information == ["Define key metrics."]
     assert output.confidence == 0.85
 
 
 def test_requirements_schema_defaults_optional_lists():
     output = RequirementsExtractionOutputSchema(
-        requirements=[
-            "Build a dashboard"
-        ],
+        requirements=["Build a dashboard"],
         confidence=0.9,
     )
-
 
     assert output.assumptions == []
     assert output.missing_information == []
@@ -283,26 +234,20 @@ def test_requirements_schema_defaults_optional_lists():
 
 def test_requirements_schema_rejects_missing_requirements():
     with pytest.raises(ValidationError):
-        RequirementsExtractionOutputSchema(
-            confidence=0.8,
-        )
+        RequirementsExtractionOutputSchema(confidence=0.8)
 
 
 def test_requirements_schema_rejects_missing_confidence():
     with pytest.raises(ValidationError):
         RequirementsExtractionOutputSchema(
-            requirements=[
-                "Build a dashboard"
-            ],
+            requirements=["Build a dashboard"],
         )
 
 
 def test_requirements_schema_rejects_confidence_below_zero():
     with pytest.raises(ValidationError):
         RequirementsExtractionOutputSchema(
-            requirements=[
-                "Build a dashboard"
-            ],
+            requirements=["Build a dashboard"],
             confidence=-0.1,
         )
 
@@ -310,9 +255,7 @@ def test_requirements_schema_rejects_confidence_below_zero():
 def test_requirements_schema_rejects_confidence_above_one():
     with pytest.raises(ValidationError):
         RequirementsExtractionOutputSchema(
-            requirements=[
-                "Build a dashboard"
-            ],
+            requirements=["Build a dashboard"],
             confidence=1.1,
         )
 
@@ -320,25 +263,17 @@ def test_requirements_schema_rejects_confidence_above_one():
 def test_requirements_schema_rejects_too_many_requirements():
     with pytest.raises(ValidationError):
         RequirementsExtractionOutputSchema(
-            requirements=[
-                f"Requirement {index}"
-                for index in range(101)
-            ]
+            requirements=[f"Requirement {index}" for index in range(101)]
         )
 
 
 def test_requirements_schema_accepts_maximum_requirements():
-    requirements = [
-        f"Requirement {index}"
-        for index in range(100)
-    ]
-
+    requirements = [f"Requirement {index}" for index in range(100)]
 
     output = RequirementsExtractionOutputSchema(
         requirements=requirements,
         confidence=0.8,
     )
-
 
     assert len(output.requirements) == 100
 
@@ -346,10 +281,7 @@ def test_requirements_schema_accepts_maximum_requirements():
 def test_requirements_schema_rejects_non_string_requirement():
     with pytest.raises(ValidationError):
         RequirementsExtractionOutputSchema(
-            requirements=[
-                "Build a dashboard",
-                123,
-            ],
+            requirements=["Build a dashboard", 123],
             confidence=0.8,
         )
 
@@ -357,13 +289,10 @@ def test_requirements_schema_rejects_non_string_requirement():
 def test_requirements_schema_rejects_unknown_fields():
     with pytest.raises(ValidationError) as exc_info:
         RequirementsExtractionOutputSchema(
-            requirements=[
-                "Build a dashboard"
-            ],
+            requirements=["Build a dashboard"],
             confidence=0.8,
             unexpected_field="value",
         )
-
 
     assert any(
         error["type"] == "extra_forbidden"
@@ -377,70 +306,34 @@ def test_requirements_schema_rejects_unknown_fields():
 
 
 def test_build_messages():
-    messages = (
-        build_requirements_extraction_messages(
-            brief_text=(
-                "Build an analytics dashboard."
-            ),
-            format_instructions=(
-                "Return JSON."
-            ),
-        )
+    messages = build_requirements_extraction_messages(
+        brief_text="Build an analytics dashboard.",
+        format_instructions="Return JSON.",
     )
-
 
     assert len(messages) == 2
-    assert (
-        "Build an analytics dashboard."
-        in messages[1].content
-    )
+    assert "Build an analytics dashboard." in messages[1].content
 
 
 def test_build_messages_includes_format_instructions():
-    messages = (
-        build_requirements_extraction_messages(
-            brief_text=(
-                "Build an analytics dashboard."
-            ),
-            format_instructions=(
-                "Return valid JSON only."
-            ),
-        )
+    messages = build_requirements_extraction_messages(
+        brief_text="Build an analytics dashboard.",
+        format_instructions="Return valid JSON only.",
     )
 
-
-    assert (
-        "Return valid JSON only."
-        in messages[0].content
-    )
+    assert "Return valid JSON only." in messages[0].content
 
 
-def test_build_messages_includes_prompt_version():
-    messages = (
-        build_requirements_extraction_messages(
-            brief_text=(
-                "Build an analytics dashboard."
-            ),
-            format_instructions=(
-                "Return JSON."
-            ),
-        )
-    )
-
-
-    assert (
-        REQUIREMENTS_EXTRACTION_PROMPT_VERSION
-        is not None
-    )
+def test_prompt_version_is_defined():
+    assert isinstance(REQUIREMENTS_EXTRACTION_PROMPT_VERSION, str)
+    assert REQUIREMENTS_EXTRACTION_PROMPT_VERSION.strip()
 
 
 def test_build_messages_rejects_empty_brief():
     with pytest.raises(WorkflowStateError):
         build_requirements_extraction_messages(
             brief_text="",
-            format_instructions=(
-                "Return JSON."
-            ),
+            format_instructions="Return JSON.",
         )
 
 
@@ -448,18 +341,14 @@ def test_build_messages_rejects_missing_brief():
     with pytest.raises(WorkflowStateError):
         build_requirements_extraction_messages(
             brief_text=None,
-            format_instructions=(
-                "Return JSON."
-            ),
+            format_instructions="Return JSON.",
         )
 
 
 def test_build_messages_rejects_empty_format_instructions():
     with pytest.raises(WorkflowStateError):
         build_requirements_extraction_messages(
-            brief_text=(
-                "Build an analytics dashboard."
-            ),
+            brief_text="Build an analytics dashboard.",
             format_instructions="",
         )
 
@@ -479,37 +368,23 @@ async def test_requirements_node_extracts_requirements(
                 "Build a dashboard",
                 "Show key metrics",
             ],
-            assumptions=[
-                "Use responsive layout."
-            ],
+            assumptions=["Use responsive layout."],
             missing_information=[],
             confidence=0.9,
         )
     )
 
+    result = await requirements_node(state_with_documents)
 
-    result = await requirements_node(
-        state_with_documents
-    )
-
-
-    assert (
-        result["current_step"]
-        == WorkflowStep.REQUIREMENTS
-    )
+    assert result["current_step"] == WorkflowStep.REQUIREMENTS
     assert result["requirements"] == [
         "Build a dashboard",
         "Show key metrics",
     ]
-    assert result["assumptions"] == [
-        "Use responsive layout."
-    ]
+    assert result["assumptions"] == ["Use responsive layout."]
     assert result["missing_information"] == []
     assert result["confidence"] == 0.9
-    assert (
-        result["requirements_status"]
-        == JobStatus.COMPLETED
-    )
+    assert result["requirements_status"] == JobStatus.COMPLETED
     assert result["current_error"] is None
     assert result["execution_logs"]
 
@@ -518,20 +393,9 @@ async def test_requirements_node_preserves_execution_identity(
     state_with_documents: dict,
     mock_llm_service: AsyncMock,
 ):
-    mock_llm_service.generate_structured.return_value = (
-        RequirementsExtractionOutputSchema(
-            requirements=[
-                "Build a dashboard"
-            ],
-            confidence=0.9,
-        )
-    )
+    mock_llm_service.generate_structured.return_value = _successful_output()
 
-
-    result = await requirements_node(
-        state_with_documents
-    )
-
+    result = await requirements_node(state_with_documents)
 
     assert result["execution_id"] == "wf_123"
     assert result["brief_id"] == "brief_456"
@@ -543,20 +407,9 @@ async def test_requirements_node_records_prompt_version(
     state_with_documents: dict,
     mock_llm_service: AsyncMock,
 ):
-    mock_llm_service.generate_structured.return_value = (
-        RequirementsExtractionOutputSchema(
-            requirements=[
-                "Build a dashboard"
-            ],
-            confidence=0.9,
-        )
-    )
+    mock_llm_service.generate_structured.return_value = _successful_output()
 
-
-    result = await requirements_node(
-        state_with_documents
-    )
-
+    result = await requirements_node(state_with_documents)
 
     assert (
         result["requirements_prompt_version"]
@@ -568,25 +421,11 @@ async def test_requirements_node_records_execution_logs(
     state_with_documents: dict,
     mock_llm_service: AsyncMock,
 ):
-    mock_llm_service.generate_structured.return_value = (
-        RequirementsExtractionOutputSchema(
-            requirements=[
-                "Build a dashboard"
-            ],
-            confidence=0.9,
-        )
-    )
+    mock_llm_service.generate_structured.return_value = _successful_output()
 
+    result = await requirements_node(state_with_documents)
 
-    result = await requirements_node(
-        state_with_documents
-    )
-
-
-    execution_logs = result[
-        "execution_logs"
-    ]
-
+    execution_logs = result["execution_logs"]
 
     assert isinstance(execution_logs, list)
     assert execution_logs
@@ -596,27 +435,13 @@ async def test_requirements_node_does_not_expose_brief_text(
     state_with_documents: dict,
     mock_llm_service: AsyncMock,
 ):
-    mock_llm_service.generate_structured.return_value = (
-        RequirementsExtractionOutputSchema(
-            requirements=[
-                "Build a dashboard"
-            ],
-            confidence=0.9,
-        )
-    )
+    mock_llm_service.generate_structured.return_value = _successful_output()
 
-
-    result = await requirements_node(
-        state_with_documents
-    )
-
-
-    serialized_result = str(result)
-
+    result = await requirements_node(state_with_documents)
 
     assert (
         "Build an internal analytics dashboard."
-        not in serialized_result
+        not in str(result)
     )
 
 
@@ -625,27 +450,51 @@ async def test_requirements_node_does_not_expose_brief_text(
 # ---------------------------------------------------------------------------
 
 
-async def test_requirements_node_requires_brief():
-    state = create_initial_state(
-        execution_id="wf_123",
-        brief_id="brief_456",
-        raw_brief_text="   ",
-    )
+async def test_requirements_node_requires_brief(
+    state: dict,
+):
+    invalid_state = {
+        **state,
+        "raw_brief_text": "   ",
+    }
 
+    result = await requirements_node(invalid_state)
 
-    result = await requirements_node(state)
-
-
-    assert (
-        result["current_step"]
-        == WorkflowStep.REQUIREMENTS
-    )
+    assert result["current_step"] == WorkflowStep.REQUIREMENTS
     assert result["current_error"]
     assert result["recoverable_error"] is False
-    assert (
-        result["requirements_status"]
-        == JobStatus.FAILED
-    )
+    assert result["requirements_status"] == JobStatus.FAILED
+
+
+@pytest.mark.parametrize("blank_brief", ["", "   ", "\n\t", None])
+async def test_requirements_node_rejects_blank_brief_values(
+    state: dict,
+    blank_brief,
+):
+    invalid_state = {
+        **state,
+        "raw_brief_text": blank_brief,
+    }
+
+    result = await requirements_node(invalid_state)
+
+    assert result["requirements_status"] == JobStatus.FAILED
+    assert result["current_error"]
+    assert result["recoverable_error"] is False
+
+
+async def test_requirements_node_does_not_call_llm_for_blank_brief(
+    state: dict,
+    mock_llm_service: AsyncMock,
+):
+    invalid_state = {
+        **state,
+        "raw_brief_text": "   ",
+    }
+
+    await requirements_node(invalid_state)
+
+    mock_llm_service.generate_structured.assert_not_called()
 
 
 async def test_requirements_node_fails_on_missing_brief(
@@ -656,16 +505,9 @@ async def test_requirements_node_fails_on_missing_brief(
         "raw_brief_text": None,
     }
 
+    result = await requirements_node(invalid_state)
 
-    result = await requirements_node(
-        invalid_state
-    )
-
-
-    assert (
-        result["requirements_status"]
-        == JobStatus.FAILED
-    )
+    assert result["requirements_status"] == JobStatus.FAILED
     assert result["current_error"]
     assert result["recoverable_error"] is False
 
@@ -681,16 +523,9 @@ async def test_requirements_node_fails_on_empty_requirements(
         )
     )
 
+    result = await requirements_node(state_with_documents)
 
-    result = await requirements_node(
-        state_with_documents
-    )
-
-
-    assert (
-        result["requirements_status"]
-        == JobStatus.FAILED
-    )
+    assert result["requirements_status"] == JobStatus.FAILED
     assert result["current_error"]
     assert result["recoverable_error"] is False
 
@@ -701,26 +536,15 @@ async def test_requirements_node_fails_on_low_confidence(
 ):
     mock_llm_service.generate_structured.return_value = (
         RequirementsExtractionOutputSchema(
-            requirements=[
-                "Build a dashboard"
-            ],
-            missing_information=[
-                "Define key metrics."
-            ],
+            requirements=["Build a dashboard"],
+            missing_information=["Define key metrics."],
             confidence=0.2,
         )
     )
 
+    result = await requirements_node(state_with_documents)
 
-    result = await requirements_node(
-        state_with_documents
-    )
-
-
-    assert (
-        result["requirements_status"]
-        == JobStatus.FAILED
-    )
+    assert result["requirements_status"] == JobStatus.FAILED
     assert result["current_error"]
     assert result["recoverable_error"] is False
 
@@ -732,14 +556,15 @@ async def test_requirements_node_fails_on_low_confidence(
 
 async def test_requirements_node_handles_provider_failure(
     state: dict,
+    mock_llm_service: AsyncMock,
 ):
+    mock_llm_service.generate_structured.side_effect = ExternalProviderError(
+        "LLM provider unavailable"
+    )
+
     result = await requirements_node(state)
 
-
-    assert (
-        result["current_step"]
-        == WorkflowStep.REQUIREMENTS
-    )
+    assert result["current_step"] == WorkflowStep.REQUIREMENTS
     assert result["current_error"]
 
 
@@ -751,16 +576,9 @@ async def test_requirements_node_handles_provider_timeout(
         "LLM provider timed out"
     )
 
+    result = await requirements_node(state_with_documents)
 
-    result = await requirements_node(
-        state_with_documents
-    )
-
-
-    assert (
-        result["requirements_status"]
-        == JobStatus.FAILED
-    )
+    assert result["requirements_status"] == JobStatus.FAILED
     assert result["current_error"]
     assert result["recoverable_error"] is True
 
@@ -773,16 +591,9 @@ async def test_requirements_node_handles_external_provider_failure(
         "LLM provider unavailable"
     )
 
+    result = await requirements_node(state_with_documents)
 
-    result = await requirements_node(
-        state_with_documents
-    )
-
-
-    assert (
-        result["requirements_status"]
-        == JobStatus.FAILED
-    )
+    assert result["requirements_status"] == JobStatus.FAILED
     assert result["current_error"]
     assert result["recoverable_error"] is True
 
@@ -795,16 +606,9 @@ async def test_requirements_node_handles_malformed_model_output(
         "Model returned invalid structured output"
     )
 
+    result = await requirements_node(state_with_documents)
 
-    result = await requirements_node(
-        state_with_documents
-    )
-
-
-    assert (
-        result["requirements_status"]
-        == JobStatus.FAILED
-    )
+    assert result["requirements_status"] == JobStatus.FAILED
     assert result["current_error"]
     assert result["recoverable_error"] is False
 
@@ -817,14 +621,9 @@ async def test_provider_failure_does_not_leak_internal_details(
         "internal secret database password"
     )
 
-
-    result = await requirements_node(
-        state_with_documents
-    )
-
+    result = await requirements_node(state_with_documents)
 
     serialized_result = str(result).lower()
-
 
     assert "internal secret" not in serialized_result
     assert "database password" not in serialized_result
@@ -840,20 +639,9 @@ async def test_successful_requirements_have_no_error_metadata(
     state_with_documents: dict,
     mock_llm_service: AsyncMock,
 ):
-    mock_llm_service.generate_structured.return_value = (
-        RequirementsExtractionOutputSchema(
-            requirements=[
-                "Build a dashboard"
-            ],
-            confidence=0.9,
-        )
-    )
+    mock_llm_service.generate_structured.return_value = _successful_output()
 
-
-    result = await requirements_node(
-        state_with_documents
-    )
-
+    result = await requirements_node(state_with_documents)
 
     assert result["current_error"] is None
     assert result["recoverable_error"] is False
@@ -868,18 +656,11 @@ async def test_failed_requirements_set_error_metadata(
         "LLM provider timed out"
     )
 
-
-    result = await requirements_node(
-        state_with_documents
-    )
-
+    result = await requirements_node(state_with_documents)
 
     assert result["current_error"]
     assert result["error_code"]
-    assert (
-        result["error_step"]
-        == WorkflowStep.REQUIREMENTS
-    )
+    assert result["error_step"] == WorkflowStep.REQUIREMENTS
     assert result["recoverable_error"] is True
 
 
@@ -891,17 +672,9 @@ async def test_failed_requirements_record_recovery_history(
         "LLM provider timed out"
     )
 
+    result = await requirements_node(state_with_documents)
 
-    result = await requirements_node(
-        state_with_documents
-    )
-
-
-    recovery_history = result.get(
-        "recovery_history",
-        [],
-    )
-
+    recovery_history = result.get("recovery_history", [])
 
     assert isinstance(recovery_history, list)
 
@@ -915,50 +688,22 @@ async def test_requirements_node_sets_requirements_step(
     state_with_documents: dict,
     mock_llm_service: AsyncMock,
 ):
-    mock_llm_service.generate_structured.return_value = (
-        RequirementsExtractionOutputSchema(
-            requirements=[
-                "Build a dashboard"
-            ],
-            confidence=0.9,
-        )
-    )
+    mock_llm_service.generate_structured.return_value = _successful_output()
 
+    result = await requirements_node(state_with_documents)
 
-    result = await requirements_node(
-        state_with_documents
-    )
-
-
-    assert (
-        result["current_step"]
-        == WorkflowStep.REQUIREMENTS
-    )
+    assert result["current_step"] == WorkflowStep.REQUIREMENTS
 
 
 async def test_successful_requirements_set_completed_status(
     state_with_documents: dict,
     mock_llm_service: AsyncMock,
 ):
-    mock_llm_service.generate_structured.return_value = (
-        RequirementsExtractionOutputSchema(
-            requirements=[
-                "Build a dashboard"
-            ],
-            confidence=0.9,
-        )
-    )
+    mock_llm_service.generate_structured.return_value = _successful_output()
 
+    result = await requirements_node(state_with_documents)
 
-    result = await requirements_node(
-        state_with_documents
-    )
-
-
-    assert (
-        result["requirements_status"]
-        == JobStatus.COMPLETED
-    )
+    assert result["requirements_status"] == JobStatus.COMPLETED
 
 
 async def test_failed_requirements_set_failed_status(
@@ -969,16 +714,9 @@ async def test_failed_requirements_set_failed_status(
         "LLM provider timed out"
     )
 
+    result = await requirements_node(state_with_documents)
 
-    result = await requirements_node(
-        state_with_documents
-    )
-
-
-    assert (
-        result["requirements_status"]
-        == JobStatus.FAILED
-    )
+    assert result["requirements_status"] == JobStatus.FAILED
 
 
 # ---------------------------------------------------------------------------
@@ -987,11 +725,4 @@ async def test_failed_requirements_set_failed_status(
 
 
 if __name__ == "__main__":
-    asyncio.run(
-        pytest.main(
-            [
-                __file__,
-                "-v",
-            ]
-        )
-    )
+    sys.exit(pytest.main([__file__, "-v"]))

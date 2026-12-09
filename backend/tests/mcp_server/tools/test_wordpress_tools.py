@@ -1,20 +1,25 @@
 ﻿"""
 Tests for WordPress MCP tool registration and input validation.
 
+
 These tests verify the public WordPress tool surface, bounded validation
 helpers, tenant-safe identifier normalization, and privacy-preserving
 registration telemetry. They do not make real WordPress API calls.
 """
 
+
 from __future__ import annotations
 
+
+import asyncio
 import inspect
 import logging
-from unittest.mock import patch
 from uuid import UUID, uuid4
+
 
 import pytest
 from fastmcp import FastMCP
+
 
 from app.core.exceptions import ValidationError
 from mcp_server.auth import MCPPrincipal
@@ -32,30 +37,65 @@ EXPECTED_TOOL_NAMES = {
     "request_wordpress_publication",
 }
 
+OTHER_DOMAIN_TOOL_NAMES = [
+    "get_document_summary",
+    "retrieve_workflow_context",
+    "approve_workflow",
+    "cancel_workflow",
+    "create_cms_draft",
+    "get_cms_content",
+    "get_figma_frame_summary",
+    "get_google_drive_file_metadata",
+    "list_google_calendar_events",
+    "list_slack_channels",
+    "search_slack_messages",
+]
+
 MAX_TAGS = 25
 MAX_TAG_LENGTH = 100
 MAX_CATEGORY_IDS = 25
 
 
+async def _resolve(value):
+    return await value
+
+
+def _run(value):
+    """Resolve an awaitable synchronously; pass other values through."""
+    if inspect.isawaitable(value):
+        return asyncio.run(_resolve(value))
+
+    return value
+
+
 def _registered_tool_names(mcp: FastMCP) -> set[str]:
-    """Read registered tool names without assuming a private API shape."""
+    """
+    List tool names through the public FastMCP API.
+
+    FastMCP 3 exposes ``list_tools()``; older versions expose ``get_tools()``
+    or an internal tool manager.
+    """
+    list_tools = getattr(mcp, "list_tools", None)
+
+    if callable(list_tools):
+        return {tool.name for tool in _run(list_tools())}
+
+    get_tools = getattr(mcp, "get_tools", None)
+
+    if callable(get_tools):
+        tools = _run(get_tools())
+
+        if isinstance(tools, dict):
+            return set(tools)
+
+        return {tool.name for tool in tools}
+
     tool_manager = getattr(mcp, "_tool_manager", None)
 
-    if tool_manager is None:
-        return set()
+    if tool_manager is not None:
+        return {tool.name for tool in _run(tool_manager.list_tools())}
 
-    listed_tools = tool_manager.list_tools()
-
-    if inspect.isawaitable(listed_tools):
-        raise AssertionError(
-            "WordPress tool registration tests require a synchronous "
-            "tool-listing interface."
-        )
-
-    return {
-        tool.name
-        for tool in listed_tools
-    }
+    raise AssertionError("Cannot list tools on this FastMCP version.")
 
 
 @pytest.fixture
@@ -81,15 +121,34 @@ def wordpress_mcp() -> FastMCP:
     return FastMCP("wordpress-tools-test")
 
 
+# ---------------------------------------------------------------------------
+# Tool registration
+# ---------------------------------------------------------------------------
+
+
+def test_fresh_server_has_no_registered_tools(
+    wordpress_mcp: FastMCP,
+) -> None:
+    """A new FastMCP server starts without tools."""
+    assert _registered_tool_names(wordpress_mcp) == set()
+
+
 def test_register_wordpress_tools_registers_expected_tools(
     wordpress_mcp: FastMCP,
 ) -> None:
     """All supported WordPress tools are registered with MCP."""
     register_wordpress_tools(wordpress_mcp)
 
-    tool_names = _registered_tool_names(wordpress_mcp)
+    assert _registered_tool_names(wordpress_mcp) == EXPECTED_TOOL_NAMES
 
-    assert tool_names == EXPECTED_TOOL_NAMES
+
+def test_register_wordpress_tools_registers_exactly_four_tools(
+    wordpress_mcp: FastMCP,
+) -> None:
+    """The public WordPress tool surface stays intentionally small."""
+    register_wordpress_tools(wordpress_mcp)
+
+    assert len(_registered_tool_names(wordpress_mcp)) == 4
 
 
 def test_register_wordpress_tools_is_idempotent_per_server(
@@ -106,11 +165,37 @@ def test_register_wordpress_tools_is_idempotent_per_server(
     assert second_tool_names == EXPECTED_TOOL_NAMES
 
 
+def test_register_wordpress_tools_does_not_share_state_between_servers() -> None:
+    """Each server receives its own tool set."""
+    first_server = FastMCP("wordpress-tools-first")
+    second_server = FastMCP("wordpress-tools-second")
+
+    register_wordpress_tools(first_server)
+
+    assert _registered_tool_names(first_server) == EXPECTED_TOOL_NAMES
+    assert _registered_tool_names(second_server) == set()
+
+    register_wordpress_tools(second_server)
+
+    assert _registered_tool_names(second_server) == EXPECTED_TOOL_NAMES
+
+
+@pytest.mark.parametrize("other_tool_name", OTHER_DOMAIN_TOOL_NAMES)
+def test_wordpress_registration_does_not_register_other_domain_tools(
+    wordpress_mcp: FastMCP,
+    other_tool_name: str,
+) -> None:
+    """WordPress registration does not accidentally register other domains."""
+    register_wordpress_tools(wordpress_mcp)
+
+    assert other_tool_name not in _registered_tool_names(wordpress_mcp)
+
+
 def test_register_wordpress_tools_logs_only_safe_metadata(
     wordpress_mcp: FastMCP,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Registration telemetry contains safe tool metadata."""
+    """Registration telemetry contains only safe, aggregate metadata."""
     with caplog.at_level(logging.INFO):
         register_wordpress_tools(wordpress_mcp)
 
@@ -122,9 +207,10 @@ def test_register_wordpress_tools_logs_only_safe_metadata(
 
     assert len(registration_records) == 1
 
-    logged_tools = registration_records[0].__dict__.get("tools")
+    record = registration_records[0]
 
-    assert logged_tools == sorted(EXPECTED_TOOL_NAMES)
+    assert record.__dict__.get("tool_family") == "wordpress"
+    assert record.__dict__.get("tool_count") == len(EXPECTED_TOOL_NAMES)
 
 
 def test_register_wordpress_tools_does_not_log_credentials(
@@ -145,41 +231,9 @@ def test_register_wordpress_tools_does_not_log_credentials(
     assert principal.user_id not in caplog.text
 
 
-def test_wordpress_tools_do_not_register_document_tools(
-    wordpress_mcp: FastMCP,
-) -> None:
-    """WordPress registration does not accidentally register other domains."""
-    register_wordpress_tools(wordpress_mcp)
-
-    tool_names = _registered_tool_names(wordpress_mcp)
-
-    assert tool_names == EXPECTED_TOOL_NAMES
-    assert "get_document_summary" not in tool_names
-    assert "retrieve_workflow_context" not in tool_names
-
-
-def test_wordpress_tools_do_not_register_google_workspace_tools(
-    wordpress_mcp: FastMCP,
-) -> None:
-    """WordPress registration does not register Google Workspace tools."""
-    register_wordpress_tools(wordpress_mcp)
-
-    tool_names = _registered_tool_names(wordpress_mcp)
-
-    assert "get_google_drive_file_metadata" not in tool_names
-    assert "get_google_calendar_events" not in tool_names
-
-
-def test_wordpress_tools_do_not_register_slack_tools(
-    wordpress_mcp: FastMCP,
-) -> None:
-    """WordPress registration does not register Slack tools."""
-    register_wordpress_tools(wordpress_mcp)
-
-    tool_names = _registered_tool_names(wordpress_mcp)
-
-    assert "list_slack_channels" not in tool_names
-    assert "search_slack_messages" not in tool_names
+# ---------------------------------------------------------------------------
+# Tag validation
+# ---------------------------------------------------------------------------
 
 
 def test_validate_tags_returns_empty_list_for_none() -> None:
@@ -194,53 +248,56 @@ def test_validate_tags_returns_empty_list_for_empty_list() -> None:
 
 def test_validate_tags_strips_and_bounds_values() -> None:
     """Tags are stripped, bounded, and returned in caller order."""
-    tags = _validate_tags(
-        [
-            "  seo  ",
-            "content",
-            "x" * 250,
-        ]
-    )
+    tags = _validate_tags(["  seo  ", "content", "x" * 250])
 
     assert tags[0] == "seo"
     assert tags[1] == "content"
-    assert len(tags[2]) == 100
+    assert len(tags[2]) == MAX_TAG_LENGTH
+
+
+def test_validate_tags_accepts_exact_maximum_tag_length() -> None:
+    """A tag at the maximum length is preserved unchanged."""
+    tag = "t" * MAX_TAG_LENGTH
+
+    assert _validate_tags([tag]) == [tag]
+
+
+def test_validate_tags_bounds_tag_just_over_maximum_length() -> None:
+    """An over-long tag is shortened to the maximum length."""
+    result = _validate_tags(["t" * (MAX_TAG_LENGTH + 1)])[0]
+
+    assert len(result) == MAX_TAG_LENGTH
+    assert set(result.rstrip(".")) == {"t"}
 
 
 def test_validate_tags_preserves_caller_order() -> None:
     """Tag ordering is preserved after normalization."""
-    tags = _validate_tags(
-        [
-            "  performance  ",
-            "accessibility",
-            "seo",
-        ]
-    )
+    tags = _validate_tags(["  performance  ", "accessibility", "seo"])
 
-    assert tags == [
-        "performance",
-        "accessibility",
-        "seo",
-    ]
+    assert tags == ["performance", "accessibility", "seo"]
 
 
 def test_validate_tags_preserves_duplicate_values() -> None:
     """Duplicate tags are preserved in caller order."""
-    tags = _validate_tags(
-        [
-            "seo",
-            "  seo  ",
-            "content",
-            "content",
-        ]
-    )
+    tags = _validate_tags(["seo", "  seo  ", "content", "content"])
 
-    assert tags == [
-        "seo",
-        "seo",
-        "content",
-        "content",
-    ]
+    assert tags == ["seo", "seo", "content", "content"]
+
+
+def test_validate_tags_preserves_internal_whitespace() -> None:
+    """Whitespace inside a tag is not collapsed."""
+    assert _validate_tags(["  web   design  "]) == ["web   design"]
+
+
+def test_validate_tags_returns_new_list_without_mutating_input() -> None:
+    """The caller's tag list is not modified."""
+    original = ["  seo  ", "", "content"]
+    snapshot = list(original)
+
+    result = _validate_tags(original)
+
+    assert original == snapshot
+    assert result is not original
 
 
 def test_validate_tags_rejects_non_list_input() -> None:
@@ -249,55 +306,53 @@ def test_validate_tags_rejects_non_list_input() -> None:
         _validate_tags("seo")
 
 
-def test_validate_tags_rejects_non_string_tag() -> None:
+@pytest.mark.parametrize("invalid_collection", [123, 1.5, {"a": "b"}, object()])
+def test_validate_tags_rejects_other_non_collection_inputs(
+    invalid_collection,
+) -> None:
+    """Scalars and mappings are rejected as tag collections."""
+    with pytest.raises(ValidationError):
+        _validate_tags(invalid_collection)
+
+
+@pytest.mark.parametrize(
+    "invalid_tag",
+    [123, 1.5, True, None, ["seo"], {"tag": "seo"}, b"seo", object()],
+)
+def test_validate_tags_rejects_non_string_tags(invalid_tag) -> None:
     """Non-string tags are rejected before service access."""
     with pytest.raises(ValidationError):
-        _validate_tags([123])
-
-
-def test_validate_tags_rejects_none_tag() -> None:
-    """A ``None`` tag value is rejected before service access."""
-    with pytest.raises(ValidationError):
-        _validate_tags([None])
+        _validate_tags(["seo", invalid_tag])
 
 
 def test_validate_tags_rejects_too_many_tags() -> None:
     """More than 25 tags are rejected."""
     with pytest.raises(ValidationError):
-        _validate_tags(
-            [f"tag-{index}" for index in range(26)]
-        )
+        _validate_tags([f"tag-{index}" for index in range(MAX_TAGS + 1)])
 
 
 def test_validate_tags_accepts_maximum_tag_count() -> None:
     """Exactly 25 tags are accepted."""
-    tags = _validate_tags(
-        [f"tag-{index}" for index in range(MAX_TAGS)]
-    )
+    tags = _validate_tags([f"tag-{index}" for index in range(MAX_TAGS)])
 
     assert len(tags) == MAX_TAGS
 
 
 def test_validate_tags_ignores_empty_values() -> None:
     """Empty and whitespace-only tags are removed."""
-    assert _validate_tags(["", "   "]) == []
+    assert _validate_tags(["", "   ", "\t", "\n"]) == []
 
 
 def test_validate_tags_mixed_empty_and_valid_values() -> None:
     """Empty values are removed without affecting valid values."""
-    tags = _validate_tags(
-        [
-            "",
-            "  seo  ",
-            "   ",
-            "content",
-        ]
-    )
+    tags = _validate_tags(["", "  seo  ", "   ", "content"])
 
-    assert tags == [
-        "seo",
-        "content",
-    ]
+    assert tags == ["seo", "content"]
+
+
+# ---------------------------------------------------------------------------
+# Category identifier validation
+# ---------------------------------------------------------------------------
 
 
 def test_validate_category_ids_returns_empty_list_for_none() -> None:
@@ -314,18 +369,33 @@ def test_validate_category_ids_normalizes_uuid_values() -> None:
     """UUID category identifiers are converted to strings."""
     category_id = uuid4()
 
-    assert _validate_category_ids([category_id]) == [
-        str(category_id)
-    ]
+    assert _validate_category_ids([category_id]) == [str(category_id)]
+
+
+def test_validate_category_ids_returns_strings_for_uuid_values() -> None:
+    """Normalized identifiers are plain strings, not UUID objects."""
+    result = _validate_category_ids([uuid4()])
+
+    assert all(isinstance(value, str) for value in result)
+    assert not any(isinstance(value, UUID) for value in result)
 
 
 def test_validate_category_ids_strips_string_values() -> None:
     """String category identifiers are stripped before use."""
     category_id = str(uuid4())
 
-    assert _validate_category_ids(
-        [f"  {category_id}  "]
-    ) == [category_id]
+    assert _validate_category_ids([f"  {category_id}  "]) == [category_id]
+
+
+def test_validate_category_ids_accepts_mixed_uuid_and_string_values() -> None:
+    """UUID objects and strings can be mixed in one request."""
+    first_id = uuid4()
+    second_id = str(uuid4())
+
+    assert _validate_category_ids([first_id, f"  {second_id}  "]) == [
+        str(first_id),
+        second_id,
+    ]
 
 
 def test_validate_category_ids_preserves_caller_order() -> None:
@@ -334,16 +404,10 @@ def test_validate_category_ids_preserves_caller_order() -> None:
     second_category_id = str(uuid4())
 
     category_ids = _validate_category_ids(
-        [
-            f"  {first_category_id}  ",
-            second_category_id,
-        ]
+        [f"  {first_category_id}  ", second_category_id]
     )
 
-    assert category_ids == [
-        first_category_id,
-        second_category_id,
-    ]
+    assert category_ids == [first_category_id, second_category_id]
 
 
 def test_validate_category_ids_preserves_duplicate_values() -> None:
@@ -351,18 +415,23 @@ def test_validate_category_ids_preserves_duplicate_values() -> None:
     category_id = str(uuid4())
 
     category_ids = _validate_category_ids(
-        [
-            category_id,
-            f"  {category_id}  ",
-            category_id,
-        ]
+        [category_id, f"  {category_id}  ", category_id]
     )
 
-    assert category_ids == [
-        category_id,
-        category_id,
-        category_id,
-    ]
+    assert category_ids == [category_id, category_id, category_id]
+
+
+def test_validate_category_ids_does_not_mutate_input() -> None:
+    """The caller's category list is not modified."""
+    category_id = str(uuid4())
+    original = [f"  {category_id}  ", ""]
+    snapshot = list(original)
+
+    result = _validate_category_ids(original)
+
+    assert original == snapshot
+    assert result == [category_id]
+    assert result is not original
 
 
 def test_validate_category_ids_rejects_non_list_input() -> None:
@@ -371,23 +440,32 @@ def test_validate_category_ids_rejects_non_list_input() -> None:
         _validate_category_ids("category-id")
 
 
-def test_validate_category_ids_rejects_invalid_value_type() -> None:
+@pytest.mark.parametrize("invalid_collection", [123, 1.5, {"a": "b"}, object()])
+def test_validate_category_ids_rejects_other_non_collection_inputs(
+    invalid_collection,
+) -> None:
+    """Scalars and mappings are rejected as category collections."""
+    with pytest.raises(ValidationError):
+        _validate_category_ids(invalid_collection)
+
+
+@pytest.mark.parametrize(
+    "invalid_value",
+    [123, 1.5, None, True, ["x"], {"id": "x"}, b"x", object()],
+)
+def test_validate_category_ids_rejects_invalid_value_types(
+    invalid_value,
+) -> None:
     """Category identifiers must be strings or UUIDs."""
     with pytest.raises(ValidationError):
-        _validate_category_ids([123])
-
-
-def test_validate_category_ids_rejects_none_value() -> None:
-    """A ``None`` category identifier is rejected."""
-    with pytest.raises(ValidationError):
-        _validate_category_ids([None])
+        _validate_category_ids([str(uuid4()), invalid_value])
 
 
 def test_validate_category_ids_rejects_too_many_values() -> None:
     """More than 25 category identifiers are rejected."""
     with pytest.raises(ValidationError):
         _validate_category_ids(
-            [str(uuid4()) for _ in range(26)]
+            [str(uuid4()) for _ in range(MAX_CATEGORY_IDS + 1)]
         )
 
 
@@ -402,7 +480,7 @@ def test_validate_category_ids_accepts_maximum_count() -> None:
 
 def test_validate_category_ids_ignores_empty_values() -> None:
     """Empty and whitespace-only category identifiers are removed."""
-    assert _validate_category_ids(["", "   "]) == []
+    assert _validate_category_ids(["", "   ", "\t"]) == []
 
 
 def test_validate_category_ids_mixed_empty_and_valid_values() -> None:
@@ -410,11 +488,7 @@ def test_validate_category_ids_mixed_empty_and_valid_values() -> None:
     category_id = str(uuid4())
 
     category_ids = _validate_category_ids(
-        [
-            "",
-            f"  {category_id}  ",
-            "   ",
-        ]
+        ["", f"  {category_id}  ", "   "]
     )
 
     assert category_ids == [category_id]
