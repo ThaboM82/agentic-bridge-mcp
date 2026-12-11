@@ -10,6 +10,7 @@ Routing principles:
   happened by the time it is routed).
 - Non-recoverable errors fail the workflow immediately.
 - Recoverable errors retry while retry attempts remain.
+- Recoverable errors whose retries are exhausted escalate to human review.
 - Guardrail-blocked output is escalated to human review.
 - Ambiguous or exhausted outcomes are escalated to human review rather
   than silently continuing.
@@ -317,6 +318,27 @@ def has_blocking_error(state: dict[str, Any]) -> bool:
     return not _is_truthy(_safe_get(state, "recoverable_error"))
 
 
+def has_exhausted_retries(state: dict[str, Any]) -> bool:
+    """
+    Return whether a recoverable error has used up its retry budget.
+
+    True only when an error is recorded, it is marked recoverable, and
+    ``should_retry`` no longer allows another attempt. A recoverable flag
+    with no recorded error is not a failure.
+
+    Args:
+        state: Current workflow state.
+
+    Returns:
+        True when the failed step must be escalated instead of retried.
+    """
+    return (
+        bool(_safe_get(state, "current_error"))
+        and _is_truthy(_safe_get(state, "recoverable_error"))
+        and not should_retry(state)
+    )
+
+
 def has_guardrail_block(state: dict[str, Any]) -> bool:
     """
     Return whether a guardrail blocked the latest node output.
@@ -465,6 +487,7 @@ def route_after_retrieval(state: dict[str, Any]) -> RouteName:
     - ``end`` when cancellation was requested.
     - ``failed`` on a non-recoverable error.
     - ``retry`` on a recoverable error with attempts remaining.
+    - ``human_review`` when a recoverable error exhausted its retries.
     - ``continue`` otherwise.
 
     Args:
@@ -487,6 +510,10 @@ def route_after_retrieval(state: dict[str, Any]) -> RouteName:
         elif should_retry(state):
             route = ROUTE_RETRY
             reason = "Retrieval failed with a recoverable error."
+
+        elif has_exhausted_retries(state):
+            route = ROUTE_HUMAN_REVIEW
+            reason = "Retrieval retry attempts are exhausted."
 
         else:
             route = ROUTE_CONTINUE
@@ -517,6 +544,7 @@ def route_after_requirements(state: dict[str, Any]) -> RouteName:
     - ``cancelled`` when cancellation was requested.
     - ``failed`` on a non-recoverable error.
     - ``retry`` on a recoverable error with attempts remaining.
+    - ``human_review`` when a recoverable error exhausted its retries.
     - ``human_review`` when no usable requirements were extracted.
     - ``continue`` otherwise.
 
@@ -540,6 +568,10 @@ def route_after_requirements(state: dict[str, Any]) -> RouteName:
         elif should_retry(state):
             route = ROUTE_RETRY
             reason = "Requirements extraction can be retried."
+
+        elif has_exhausted_retries(state):
+            route = ROUTE_HUMAN_REVIEW
+            reason = "Requirements extraction retry attempts are exhausted."
 
         elif not has_requirements(state):
             route = ROUTE_HUMAN_REVIEW
@@ -574,6 +606,7 @@ def route_after_design(state: dict[str, Any]) -> RouteName:
     - ``end`` when cancellation was requested.
     - ``failed`` on a non-recoverable error.
     - ``retry`` on a recoverable error with attempts remaining.
+    - ``human_review`` when a recoverable error exhausted its retries.
     - ``continue`` otherwise.
 
     Args:
@@ -596,6 +629,10 @@ def route_after_design(state: dict[str, Any]) -> RouteName:
         elif should_retry(state):
             route = ROUTE_RETRY
             reason = "Design generation can be retried."
+
+        elif has_exhausted_retries(state):
+            route = ROUTE_HUMAN_REVIEW
+            reason = "Design generation retry attempts are exhausted."
 
         else:
             route = ROUTE_CONTINUE
@@ -627,6 +664,7 @@ def route_after_generation(state: dict[str, Any]) -> RouteName:
     - ``failed`` on a non-recoverable error.
     - ``human_review`` when a guardrail blocked the output.
     - ``retry`` on a recoverable error with attempts remaining.
+    - ``human_review`` when a recoverable error exhausted its retries.
     - ``human_review`` when no generated artifacts were produced.
     - ``continue`` otherwise.
 
@@ -654,6 +692,10 @@ def route_after_generation(state: dict[str, Any]) -> RouteName:
         elif should_retry(state):
             route = ROUTE_RETRY
             reason = "Code generation can be retried."
+
+        elif has_exhausted_retries(state):
+            route = ROUTE_HUMAN_REVIEW
+            reason = "Code generation retry attempts are exhausted."
 
         elif not has_generated_artifacts(state):
             route = ROUTE_HUMAN_REVIEW
@@ -820,6 +862,7 @@ def route_after_publication(state: dict[str, Any]) -> RouteName:
     Routes to:
     - ``failed`` on a non-recoverable error.
     - ``retry`` on a recoverable error with attempts remaining.
+    - ``human_review`` when a recoverable error exhausted its retries.
     - ``end`` when publication completed.
 
     Args:
@@ -838,6 +881,10 @@ def route_after_publication(state: dict[str, Any]) -> RouteName:
         elif should_retry(state):
             route = ROUTE_RETRY
             reason = "Publication can be retried."
+
+        elif has_exhausted_retries(state):
+            route = ROUTE_HUMAN_REVIEW
+            reason = "Publication retry attempts are exhausted."
 
         else:
             route = ROUTE_END
@@ -920,6 +967,8 @@ def route_on_start(state: dict[str, Any]) -> RouteName:
     - ``end`` when cancellation is requested.
     - ``failed`` when a blocking error is already present.
     - ``retry`` when a recoverable startup error can be retried.
+    - ``human_review`` when a recoverable startup error exhausted its
+      retries.
     - ``continue`` when the workflow can begin normally.
 
     Args:
@@ -942,6 +991,10 @@ def route_on_start(state: dict[str, Any]) -> RouteName:
         elif should_retry(state):
             route = ROUTE_RETRY
             reason = "Workflow startup can be retried."
+
+        elif has_exhausted_retries(state):
+            route = ROUTE_HUMAN_REVIEW
+            reason = "Workflow startup retry attempts are exhausted."
 
         else:
             route = ROUTE_CONTINUE
@@ -1073,6 +1126,7 @@ __all__ = [
     "ROUTE_UNKNOWN",
     "RouteName",
     "has_blocking_error",
+    "has_exhausted_retries",
     "has_generated_artifacts",
     "has_guardrail_block",
     "has_requirements",

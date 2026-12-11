@@ -1,12 +1,9 @@
 """
 Routing-guard tests for app.graph.guards.
 
-Covers: cancel-first precedence, retry budgets, guardrail escalation,
-human-review gating, malformed state, immutability, fail-closed behaviour,
-and bounded/non-sensitive logging.
-
-Requires the guards patches: cancel-first in route_after_review and
-route_on_workflow_error, plus has_guardrail_block in route_after_generation.
+Covers: cancel-first precedence, retry budgets, exhausted-retry escalation,
+guardrail escalation, human-review gating, malformed state, immutability,
+fail-closed behaviour, and bounded/non-sensitive logging.
 """
 
 from __future__ import annotations
@@ -27,6 +24,7 @@ from app.graph.guards import (
     ROUTE_RETRY,
     _log_route_decision,
     has_blocking_error,
+    has_exhausted_retries,
     has_generated_artifacts,
     has_guardrail_block,
     has_requirements,
@@ -80,6 +78,15 @@ ALL_ROUTERS = [
 # cancelled would misreport what happened.
 CANCEL_FIRST_ROUTERS = [
     router for router in ALL_ROUTERS if router is not route_after_publication
+]
+
+# Routers that previously continued or ended silently when a recoverable
+# error had used up its retry budget.
+EXHAUSTION_ROUTERS = [
+    route_after_retrieval,
+    route_after_design,
+    route_on_start,
+    route_after_publication,
 ]
 
 CANCELLED_OR_END = {ROUTE_CANCELLED, ROUTE_END}
@@ -343,6 +350,106 @@ class TestStatePredicates:
     )
     def test_is_workflow_paused(self, state, expected):
         assert is_workflow_paused(state) is expected
+
+
+# ---------------------------------------------------------------------------
+# Exhausted retries
+# ---------------------------------------------------------------------------
+
+
+class TestHasExhaustedRetries:
+    def test_true_when_budget_is_spent(self):
+        assert has_exhausted_retries(dict(RECOVERABLE_EXHAUSTED)) is True
+
+    def test_true_with_custom_budget(self):
+        state = {
+            "current_error": "boom",
+            "recoverable_error": True,
+            "retry_count": 1,
+            "max_retries": 1,
+        }
+        assert has_exhausted_retries(state) is True
+
+    def test_false_when_retries_remain(self):
+        state = {"current_error": "boom", "recoverable_error": True, "retry_count": 0}
+        assert has_exhausted_retries(state) is False
+
+    def test_false_without_a_recorded_error(self):
+        state = {"recoverable_error": True, "retry_count": 3}
+        assert has_exhausted_retries(state) is False
+
+    def test_false_for_empty_error_text(self):
+        state = {"current_error": "", "recoverable_error": True, "retry_count": 3}
+        assert has_exhausted_retries(state) is False
+
+    def test_false_for_non_recoverable_error(self):
+        assert has_exhausted_retries({"current_error": "boom"}) is False
+
+    def test_false_for_empty_state(self):
+        assert has_exhausted_retries({}) is False
+
+    def test_false_for_non_dict_state(self):
+        assert has_exhausted_retries(None) is False
+
+    def test_cancelled_state_still_reports_the_exhausted_error(self):
+        state = {**RECOVERABLE_EXHAUSTED, "cancel_requested": True}
+        assert has_exhausted_retries(state) is True
+
+
+class TestExhaustedRetriesEscalate:
+    @pytest.mark.parametrize("router", EXHAUSTION_ROUTERS)
+    def test_exhausted_retries_escalate_to_human_review(self, router):
+        assert router(dict(RECOVERABLE_EXHAUSTED)) == ROUTE_HUMAN_REVIEW
+
+    @pytest.mark.parametrize("router", EXHAUSTION_ROUTERS)
+    def test_retries_remaining_still_retry(self, router):
+        state = {"current_error": "boom", "recoverable_error": True, "retry_count": 0}
+        assert router(state) == ROUTE_RETRY
+
+    @pytest.mark.parametrize("router", EXHAUSTION_ROUTERS)
+    def test_custom_budget_exhausted_escalates(self, router):
+        state = {
+            "current_error": "boom",
+            "recoverable_error": True,
+            "retry_count": 1,
+            "max_retries": 1,
+        }
+        assert router(state) == ROUTE_HUMAN_REVIEW
+
+    @pytest.mark.parametrize("router", EXHAUSTION_ROUTERS)
+    def test_non_recoverable_error_still_fails(self, router):
+        assert router({"current_error": "boom"}) == ROUTE_FAILED
+
+    def test_requirements_escalate_even_with_requirements_present(self):
+        state = {**RECOVERABLE_EXHAUSTED, "extracted_requirements": ["Login form"]}
+        assert route_after_requirements(state) == ROUTE_HUMAN_REVIEW
+
+    def test_requirements_escalate_when_none_were_extracted(self):
+        assert route_after_requirements(dict(RECOVERABLE_EXHAUSTED)) == ROUTE_HUMAN_REVIEW
+
+    def test_generation_escalates_even_with_artifacts_present(self):
+        state = {**RECOVERABLE_EXHAUSTED, "generated_code_files": ARTIFACTS}
+        assert route_after_generation(state) == ROUTE_HUMAN_REVIEW
+
+    def test_generation_escalates_when_no_artifacts(self):
+        assert route_after_generation(dict(RECOVERABLE_EXHAUSTED)) == ROUTE_HUMAN_REVIEW
+
+    def test_publication_error_escalates_even_if_cancel_requested(self):
+        # Publication ignores cancellation; a real failure must not end silently.
+        state = {**RECOVERABLE_EXHAUSTED, "cancel_requested": True}
+        assert route_after_publication(state) == ROUTE_HUMAN_REVIEW
+
+    @pytest.mark.parametrize(
+        "router",
+        [route_after_retrieval, route_after_design, route_on_start],
+    )
+    def test_cancel_still_beats_exhausted_retries(self, router):
+        state = {**RECOVERABLE_EXHAUSTED, "cancel_requested": True}
+        assert router(state) in CANCELLED_OR_END
+
+    def test_recoverable_flag_without_error_does_not_escalate(self):
+        state = {"recoverable_error": True, "retry_count": 3}
+        assert route_after_design(state) == ROUTE_CONTINUE
 
 
 # ---------------------------------------------------------------------------
@@ -681,37 +788,6 @@ class TestStartPauseCompletion:
 
 
 # ---------------------------------------------------------------------------
-# Known gaps: exhausted retries should escalate, not continue silently
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "Known gap: exhausted recoverable errors continue silently instead "
-        "of escalating to human review."
-    ),
-)
-@pytest.mark.parametrize(
-    "router",
-    [route_after_retrieval, route_after_design, route_on_start],
-)
-def test_exhausted_retries_escalate_to_human_review(router):
-    assert router(dict(RECOVERABLE_EXHAUSTED)) == ROUTE_HUMAN_REVIEW
-
-
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "Known gap: a publication error with retries exhausted ends the "
-        "workflow as if it succeeded."
-    ),
-)
-def test_publication_exhausted_retries_do_not_end_silently():
-    assert route_after_publication(dict(RECOVERABLE_EXHAUSTED)) != ROUTE_END
-
-
-# ---------------------------------------------------------------------------
 # Malformed state, immutability, fail-closed behaviour
 # ---------------------------------------------------------------------------
 
@@ -739,6 +815,15 @@ class TestRobustness:
             "extracted_requirements": ["req"],
             "guardrail_blocked": False,
         }
+        snapshot = copy.deepcopy(state)
+
+        router(state)
+
+        assert state == snapshot
+
+    @pytest.mark.parametrize("router", ALL_ROUTERS)
+    def test_exhausted_state_is_not_mutated(self, router):
+        state = {"execution_id": "exec-2", **RECOVERABLE_EXHAUSTED}
         snapshot = copy.deepcopy(state)
 
         router(state)
@@ -793,6 +878,19 @@ class TestLogging:
         )
         assert record.route == ROUTE_CANCELLED
 
+    def test_exhausted_retry_escalation_is_logged(self, caplog):
+        caplog.set_level(logging.INFO, logger=GUARD_LOGGER)
+
+        route_after_design({"execution_id": "exec-46", **RECOVERABLE_EXHAUSTED})
+
+        record = next(
+            record
+            for record in caplog.records
+            if record.getMessage() == "workflow_route_selected"
+        )
+        assert record.route == ROUTE_HUMAN_REVIEW
+        assert "exhausted" in record.reason
+
     def test_reason_is_truncated(self, caplog):
         caplog.set_level(logging.INFO, logger=GUARD_LOGGER)
 
@@ -819,6 +917,22 @@ class TestLogging:
             "recoverable_error": True,
             "generated_code_files": {"a.py": secret},
             "extracted_requirements": [secret],
+        }
+
+        router(state)
+
+        for record in caplog.records:
+            assert secret not in str(record.__dict__)
+
+    @pytest.mark.parametrize("router", ALL_ROUTERS)
+    def test_exhausted_logs_never_contain_state_content(self, router, caplog):
+        caplog.set_level(logging.DEBUG, logger=GUARD_LOGGER)
+        secret = "SECRET-TOKEN-456"
+        state = {
+            "execution_id": "exec-47",
+            "current_error": secret,
+            "recoverable_error": True,
+            "retry_count": 3,
         }
 
         router(state)
